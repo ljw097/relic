@@ -20,13 +20,17 @@ import re
 import shutil
 import socket
 import subprocess
-import termios
 import threading
 import time
 from dataclasses import dataclass, field
 
 from ..sysenv import child_env
 from .mi import GdbMI, MIError
+
+try:                                    # (Unix: the program runs on a pseudo-terminal)
+    import termios
+except ImportError:                     # Windows: no ptys, the program's I/O goes through pipes
+    termios = None
 
 # general-purpose registers shown first, per gdb architecture name prefix
 _GPRS = {
@@ -223,16 +227,20 @@ class Session:
         self._maps: list[Mapping] | None = None
         self._out: list[bytes] = []
         self._out_lock = threading.Lock()
-        self.master, slave = os.openpty()
-        # what the program prints arrives as is (no echo of the input, no \n -> \r\n)
-        attrs = termios.tcgetattr(slave)
-        attrs[1] &= ~termios.ONLCR
-        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-        self.tty = os.ttyname(slave)
-        self._slave = slave
-        self._tty_reader = threading.Thread(target=self._read_tty, daemon=True)
-        self._tty_reader.start()
+        self.master: int | None = None
+        self._slave: int | None = None
+        self.tty: str | None = None
+        if termios is not None and hasattr(os, "openpty"):
+            self.master, slave = os.openpty()
+            # what the program prints arrives as is (no echo of the input, no \n -> \r\n)
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.ONLCR
+            attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            self.tty = os.ttyname(slave)
+            self._slave = slave
+            self._tty_reader = threading.Thread(target=self._read_tty, daemon=True)
+            self._tty_reader.start()
         try:
             self.mi.command(f'-file-exec-and-symbols "{_mi_quote(self.path)}"')
         except MIError as e:
@@ -243,7 +251,13 @@ class Session:
         self.mi.console("set disassembly-flavor intel")
         t = self.target
         if t.kind == "local":
-            self.mi.command(f"-inferior-tty-set {self.tty}")
+            if self.tty is not None:
+                self.mi.command(f"-inferior-tty-set {self.tty}")
+            else:                                   # (Windows' gdb: the program gets a console of its own)
+                try:
+                    self.mi.console("set new-console on")
+                except MIError:
+                    pass
             for k, v in t.env.items():
                 self.mi.console(f"set environment {k}={v}")
             if t.cwd:
@@ -290,7 +304,8 @@ class Session:
             except OSError:
                 pass
             return
-        os.write(self.master, data)
+        if self.master is not None:
+            os.write(self.master, data)
 
     def _read_pipe(self, fd: int):
         """A program's output through a pipe (wine), handled like the terminal's."""
@@ -415,12 +430,34 @@ class Session:
         for k, v in t.env.items():
             cmd += ["-E", f"{k}={v}"]
         cmd += [self.path, *self.args]
-        stdin = open(t.stdin, "rb") if t.stdin else self._slave       # noqa: SIM115 - closed with qemu
-        self.qemu = subprocess.Popen(cmd, stdin=stdin, stdout=self._slave, stderr=self._slave,
-                                     cwd=t.cwd or None, env=child_env(), start_new_session=True)
+        if self._slave is not None:
+            stdin = open(t.stdin, "rb") if t.stdin else self._slave   # noqa: SIM115 - closed with qemu
+            self.qemu = subprocess.Popen(cmd, stdin=stdin, stdout=self._slave, stderr=self._slave,
+                                         cwd=t.cwd or None, env=child_env(), start_new_session=True)
+            if t.stdin:
+                stdin.close()
+        else:
+            self.qemu = self._spawn_piped(cmd, t, child_env(), stderr=subprocess.STDOUT)
+        return f"127.0.0.1:{port}"
+
+    def _spawn_piped(self, cmd: list[str], t: Target, env: dict, stderr) -> subprocess.Popen:
+        """Start a process with its input and output on pipes (read_output / send_input)."""
+        if t.stdin:
+            stdin = open(t.stdin, "rb")                                 # noqa: SIM115 - closed below
+        else:
+            stdin, self._pipe_in = os.pipe()
+        out_r, out_w = os.pipe()
+        if stderr is subprocess.STDOUT:
+            stderr = out_w
+        proc = subprocess.Popen(cmd, stdin=stdin, stdout=out_w, stderr=stderr, cwd=t.cwd or None, env=env,
+                                start_new_session=True)
+        os.close(out_w)
         if t.stdin:
             stdin.close()
-        return f"127.0.0.1:{port}"
+        else:
+            os.close(stdin)
+        threading.Thread(target=self._read_pipe, args=(out_r,), daemon=True).start()
+        return proc
 
     def _start_wine(self) -> str:
         """Run a Windows program under Windows' own gdbserver.exe, both under wine, on a free local
@@ -438,20 +475,8 @@ class Session:
         env = child_env({"WINEDEBUG": "-all", **t.env})
         # pipes, not the terminal: given a tty, wine plays a Windows console on it (escape codes,
         # Enter as \r)
-        if t.stdin:
-            stdin = open(t.stdin, "rb")                                 # noqa: SIM115 - closed below
-        else:
-            stdin, self._pipe_in = os.pipe()
-        out_r, out_w = os.pipe()
-        self.qemu = subprocess.Popen([wine, server, f"127.0.0.1:{port}", self.path, *self.args], stdin=stdin,
-                                     stdout=out_w, stderr=subprocess.DEVNULL, cwd=t.cwd or None, env=env,
-                                     start_new_session=True)
-        os.close(out_w)
-        if t.stdin:
-            stdin.close()
-        else:
-            os.close(stdin)
-        threading.Thread(target=self._read_pipe, args=(out_r,), daemon=True).start()
+        self.qemu = self._spawn_piped([wine, server, f"127.0.0.1:{port}", self.path, *self.args], t, env,
+                                      stderr=subprocess.DEVNULL)
         return f"127.0.0.1:{port}"
 
     def detach(self):
