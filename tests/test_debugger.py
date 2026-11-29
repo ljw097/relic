@@ -268,3 +268,28 @@ def test_program_arguments_reach_the_program_as_typed():
     r = subprocess.run(["sh", "-c", "printf '[%s]\\n' " + " ".join(_quote(a) for a in args)],
                        capture_output=True, text=True, check=True)
     assert r.stdout.splitlines() == [f"[{a}]" for a in args]
+
+
+def test_session_module_imports_without_termios(monkeypatch):
+    """Windows has no termios (issue #89): importing the debugger (the GUI does at startup)
+    must not fail, and a session falls back to pipes for the program's I/O."""
+    import builtins
+    import importlib
+    import sys
+
+    real_import = builtins.__import__
+
+    def no_termios(name, *args, **kwargs):
+        if name == "termios":
+            raise ImportError("No module named 'termios'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_termios)
+    monkeypatch.delitem(sys.modules, "termios", raising=False)
+    import relic.debugger.session as session
+    try:
+        mod = importlib.reload(session)
+        assert mod.termios is None
+    finally:
+        monkeypatch.setattr(builtins, "__import__", real_import)
+        importlib.reload(session)

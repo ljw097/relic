@@ -14,7 +14,7 @@ on:
       version:
         description: "Version (must equal pyproject.toml's)"
         required: true
-        default: "1.7.0"
+        default: "1.7.1"
       prerelease:
         description: "Mark as a pre-release (beta)"
         type: boolean
@@ -111,6 +111,8 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --name Relic --collect-submodules relic packaging/relic_app.py
           python -m relic info dist/Relic.exe | head -3
+          # what the GUI imports at startup must not need Unix-only modules (termios, #89)
+          python -c "import relic.debugger.session, relic.gui.debugger, relic.gui.main_window"
           mkdir out && cp dist/Relic.exe "out/${{ matrix.asset }}.exe"
       - name: Build (macOS)
         if: runner.os == 'macOS'
