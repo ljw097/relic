@@ -1231,7 +1231,8 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             args.append(Intrinsic(STRUCT + an.resolve_type(prm.ctype).strip()[7:].strip(), tuple(parts),
                                   sum(x.bits for x in prm.pieces)))
             continue
-        fl = isinstance(prm.loc, str) and prm.loc.startswith("xmm")
+        from .fpabi import is_fp_reg
+        fl = isinstance(prm.loc, str) and is_fp_reg(prm.loc)
         v = value(prm.loc, 32 if an.resolve_type(prm.ctype).strip() == "float" else 64, fl)
         if v is None:
             return False

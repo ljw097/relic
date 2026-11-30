@@ -218,6 +218,8 @@ class CWriter:
         wanted = an.var_types.get(prep.fn.addr, {})
         user_types: dict[str, str] = {}
         for name in set(self.types) | set(self.p.params):
+            if name in self.agg_fields:
+                continue        # (a struct's register: RISC-V `a1` is not the parameter named a1)
             gen = self.names.get(name, name)
             if gen in wanted:
                 user_types[name] = wanted[gen]
@@ -850,6 +852,32 @@ class CWriter:
                     # bytes there, not a variable of its own
                     self.stack_puns[sl.name()] = (base_slot.name(), rel, sl.width * 8)
 
+    def _floats_into_fields(self):
+        """A variable only ever copied whole into float / double variables (a stack struct's float
+        field, a struct argument's float part) holds one: RISC-V loads a double constant with `ld`
+        into an integer register, then stores it."""
+        while True:
+            into: dict[str, int] = {}
+            other: set[str] = set()
+            for st in self.p.fn.stmts():
+                if isinstance(st, Assign) and isinstance(st.dst, (Var, StackVar)) and st.dst.name in self.ftypes \
+                        and isinstance(st.src, (Var, StackVar)) and st.src.bits == st.dst.bits:
+                    into[st.src.name] = st.dst.bits
+                    continue
+                for top in ir.stmt_exprs(st):
+                    if isinstance(st, Assign) and top is st.dst:
+                        continue
+                    for e in ir.walk(top):
+                        if isinstance(e, (Var, StackVar)):
+                            other.add(e.name)
+            new = [(n, b) for n, b in into.items() if n not in other and n not in self.ftypes and b in (32, 64)
+                   and not (self.types.get(n) is not None and self.types[n].ptr)]
+            if not new:
+                return
+            for name, bits in new:
+                self.ftypes[name] = bits
+                self.types[name] = CType(float_ctype(bits))
+
     def _field_float(self, slot: str, entry: dict, rel: int, bits: int, width: int):
         """A stack struct's float / double field: the slot holding it is one (`var_b8.x = 1.0`,
         not the constant's bits)."""
@@ -1370,6 +1398,14 @@ class CWriter:
             if slot is not None and slot.kind == "buffer":
                 return self.vname(e.name), PREC_POSTFIX
             return f"&{self.vname(e.name)}", PREC_UNARY
+        if isinstance(e, Load) and isinstance(e.addr, Const) and e.bits in (32, 64):
+            # an unnamed constant in read-only data read as an integer (the bits of a double
+            # `ld` into an integer register): its value, not the address (wrong once relocated)
+            from .fpconst import _ro_value
+            c = _ro_value(self.an, e)
+            if c is not None and self.symbol(e.addr.value) is None and self.string(e.addr.value) is None and \
+                    self.an.bin.section_at(c.value) is None:
+                return self._num(c), PREC_POSTFIX
         if isinstance(e, Load):
             text = self.mem(e.addr, e.bits)
             return text, PREC_UNARY if text.startswith("*") else PREC_POSTFIX
@@ -2224,6 +2260,7 @@ class CWriter:
         self.emit("{", None, 0)
         self._bitfield_stores()
         self._find_stack_structs()
+        self._floats_into_fields()
         self.declarations(1)
         body = _flatten(self.p.tree)
         if body and isinstance(body[-1], Ret) and body[-1].stmt.value is None:

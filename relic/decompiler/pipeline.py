@@ -109,7 +109,7 @@ def prepare(an: "Analysis", func: "Function") -> Prepared:
     narrow_library_results(fn)
     narrow_call_args(an, arch, fn)
     w = _result_width(an, func, fn, arch, fret, user_ret, rets)
-    _simplify(an, fn, arch)
+    _simplify(an, fn, arch, agg)
     st = Structurer(fn)
     tree = st.run()
     from .chains import switchify
@@ -233,7 +233,7 @@ def _result_width(an: "Analysis", func: "Function", fn: IRFunction, arch: ArchIn
     return None
 
 
-def _simplify(an: "Analysis", fn: IRFunction, arch: ArchInfo):
+def _simplify(an: "Analysis", fn: IRFunction, arch: ArchInfo, agg=None):
     """Narrowing, constants, temporaries inlined, divisions by constants, short circuits: the
     clean-up between out-of-SSA and structuring."""
     from .arch import sext_ints
@@ -244,6 +244,12 @@ def _simplify(an: "Analysis", fn: IRFunction, arch: ArchInfo):
     # RISC-V and MIPS n64 pass an `int` sign-extended to 64 bits: a parameter read as its low half and
     # otherwise only compared is one
     sext_params = frozenset(int_arg_regs(arch)) if sext_ints(arch) else frozenset()
+    if agg is not None and sext_params:
+        # (a struct's register is not one sign-extended int: its fields' bits, a long, a pointer)
+        sext_params -= {x.loc for p in agg.params for x in p.pieces if isinstance(x.loc, str)}
+        sext_params -= {p.ref for p in agg.params if p.ref}
+        sext_params -= {p.loc for p in agg.params if isinstance(p.loc, str) and
+                        _type_bits(an.resolve_type(p.ctype).strip(), arch.bits) != 32}
     narrow(fn, sext_params=set(sext_params))
     _redundant_masks(fn)                    # (narrowing leaves `(int)c & 0xff` of a loaded byte)
     if arch.name.startswith("riscv"):

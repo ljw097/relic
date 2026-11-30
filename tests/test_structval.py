@@ -317,3 +317,60 @@ def test_cross_aarch64_result_pointer_without_a_header(opt, tmp_path):
     for args in ([], ["x", "y"]):
         want = subprocess.run([*run, exe, *args], capture_output=True, text=True).stdout
         assert subprocess.run([*run, out, *args], capture_output=True, text=True).stdout == want and want
+
+
+_PROGRAMS = {
+    "structval": ["add", "norm", "scale", "make", "total", "late", "build", "fill", "main"],
+    "structval2": ["v2add", "v2dot", "v3cross", "v3scale", "span_from", "span_skip", "span_count", "parse",
+                   "rgba_sum", "main"],
+    "structval_packed": ["swap", "tsum", "first", "mk", "main"],
+}
+
+
+def _cross_roundtrip(cc: str, run: list[str], opt: str, prog: str, tmp_path, flags=(), libs=("-lm",)):
+    """Build `tests/src/<prog>.c` with `cc`, decompile its functions with the header's prototypes,
+    build the pseudocode again and run both (under `run`): the pseudocode of every function."""
+    src, hdr = (os.path.join(HERE, "src", f"{prog}.{x}") for x in ("c", "h"))
+    exe = str(tmp_path / "p")
+    subprocess.run([cc, f"-{opt}", "-fno-inline", "-fno-tree-vectorize", *flags, "-o", exe, src, *libs],
+                   check=True, capture_output=True)
+    an = analyze(exe)
+    with open(hdr) as fp:
+        header = fp.read()
+    an.import_header(header)
+    code = {f: decompile(an, an.function_by_name(f)).text for f in _PROGRAMS[prog]}
+    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in _PROGRAMS[prog]]
+    re_c = tmp_path / "re.c"
+    re_c.write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
+                    "extern int __printf_chk(int, const char *, ...);\n" + header + "\n" + "\n".join(body))
+    out = str(tmp_path / "re")
+    r = subprocess.run([cc, "-w", *flags, "-o", out, str(re_c), *libs], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + re_c.read_text()
+    for args in ([], ["x"], ["x", "y", "z", "w"]):
+        want = subprocess.run([*run, exe, *args], capture_output=True, text=True).stdout
+        got = subprocess.run([*run, out, *args], capture_output=True, text=True).stdout
+        assert got == want and want, re_c.read_text()
+    return code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_riscv64_recompiles(prog, opt, tmp_path):
+    """RISC-V LP64D: a struct of one or two floating-point fields in fa registers (one of each
+    kind: `struct mix` in a0 and fa0), others up to 16 bytes in a registers (fields sharing one
+    read as its bits), bigger ones by reference, a big result through a0, a struct split between
+    a7 and the stack -- the pseudocode, built again and run under qemu, prints what the program
+    prints."""
+    cc, qemu = shutil.which("riscv64-linux-gnu-gcc"), shutil.which("qemu-riscv64")
+    if cc is None or qemu is None or not os.path.isdir("/usr/riscv64-linux-gnu"):
+        pytest.skip("needs riscv64-linux-gnu-gcc and qemu-riscv64")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/riscv64-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        sig = {f: next(ln for ln in code[f].splitlines() if f + "(" in ln) for f in ("add", "scale", "late", "build")}
+        assert sig["add"] == "struct pt add(struct pt a1, struct pt a2)"
+        assert sig["scale"] == "double scale(struct mix a1, int a2)"
+        assert sig["late"] == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+        assert sig["build"] == "struct wide build(struct q a1, struct dq a2)"
+        assert "no struct" not in code["add"] and "a1.tag" in code["scale"]
+    if prog == "structval_packed" and opt != "O0":
+        assert "a1.b" in code["swap"] and "a1.y" in code["tsum"], code
