@@ -295,7 +295,15 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
                 off + sl.width <= wide.offset + wide.width:
             del frame.slots[off]
             continue
-        wide = sl if sl.kind == "local" and sl.width >= 2 else None
+        if wide is not None and sl.kind == "local" and off < wide.offset + wide.width and sl.width >= 2:
+            # a word written across the end of another (gcc fills a `struct { float x, y, z; }`
+            # with two overlapping 8-byte stores): one object, its bytes -- two variables would
+            # lose what each write puts in the other
+            wide.width = off + sl.width - wide.offset
+            wide.taken, wide.kind = True, "buffer"
+            del frame.slots[off]
+            continue
+        wide = sl if sl.kind == "local" and sl.width >= 2 or sl is wide else None
     # size each slot by the distance to the next slot above it; classify leftovers
     offs = sorted(frame.slots)
     for i, off in enumerate(offs):

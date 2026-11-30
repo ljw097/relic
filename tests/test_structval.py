@@ -157,7 +157,7 @@ def test_classify():
         [("INTEGER", 0), ("SSE", 8)]
     assert classify(_Struct("big", 24, 8, [(0, 8, "long", "a"), (8, 8, "long", "b"), (16, 8, "long", "c")])) is None
     ff = _Struct("ff", 8, 4, [(0, 4, "float", "u"), (4, 4, "float", "v")])
-    assert classify(ff) is None and packed(ff)
+    assert classify(ff) == [("SSE", 0)] and packed(ff)     # (two floats: the lanes of xmm0)
     # two ints in one register: passed as that register's bits, shown as the struct
     assert not packed(_Struct("pair", 8, 4, [(0, 4, "", "a"), (4, 4, "", "b")]))
 
@@ -205,7 +205,7 @@ def test_a_register_read_back_a_byte_at_a_time_is_one_variable(tmp_path):
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
-@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed"])
+@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed", "structval_floats"])
 def test_win64_recompiles(prog, opt, tmp_path):
     """Microsoft x64 (MinGW): a struct of 1, 2, 4 or 8 bytes in one integer register, any other
     by reference to the caller's copy (in a register or, fifth and on, on the stack), a result
@@ -354,7 +354,24 @@ _PROGRAMS = {
     "structval2": ["v2add", "v2dot", "v3cross", "v3scale", "span_from", "span_skip", "span_count", "parse",
                    "rgba_sum", "main"],
     "structval_packed": ["swap", "tsum", "first", "mk", "main"],
+    "structval_floats": ["addf", "dotf", "scl", "lenz", "mkfi", "usefi", "main"],
 }
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2", "O3"])
+def test_floats_sharing_a_register(opt, tmp_path):
+    """x86-64: `struct { float x, y; }` travels in the low 64 bits of one xmm register; gcc takes
+    it apart and builds it with `movq` + shifts, `shufps`, `unpcklps`, packed `mulps`, or a spill
+    and two `movss`. The fields read as `a1.y` and the struct is built as `(struct v2f){ ... }`;
+    a float next to an int in one integer register reads as its field too. The pseudocode,
+    compiled again, prints what the program prints."""
+    if shutil.which("gcc") is None:
+        pytest.skip("no gcc")
+    code = _cross_roundtrip("gcc", [], opt, "structval_floats", tmp_path)
+    assert code["addf"].splitlines()[0] == "struct v2f addf(struct v2f a1, struct v2f a2)"
+    if opt != "O0":
+        assert "a1.y * a2.y" in code["addf"] and "a1.y * a2.y" in code["dotf"], code
+        assert "a1.f" in code["usefi"] and "r1.y" in code["main"], code
 
 
 def _cross_roundtrip(cc: str, run: list[str], opt: str, prog: str, tmp_path, flags=(), libs=("-lm",)):
@@ -404,3 +421,21 @@ def test_cross_riscv64_recompiles(prog, opt, tmp_path):
         assert "no struct" not in code["add"] and "a1.tag" in code["scale"]
     if prog == "structval_packed" and opt != "O0":
         assert "a1.b" in code["swap"] and "a1.y" in code["tsum"], code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_aarch64_programs_recompile(prog, opt, tmp_path):
+    """AAPCS64 with every program: a struct that no longer fits in the core registers goes on the
+    stack whole (`late`'s second `struct q`), an HFA of floats in s registers, floats in core
+    registers (gcc packs them with `bfi`, takes them apart with `ushr`), fixed-point conversions,
+    a 32-byte copy with `ld1` / `st1`."""
+    cc, qemu = shutil.which("aarch64-linux-gnu-gcc"), shutil.which("qemu-aarch64")
+    if cc is None or qemu is None or not os.path.isdir("/usr/aarch64-linux-gnu"):
+        pytest.skip("needs aarch64-linux-gnu-gcc and qemu-aarch64")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/aarch64-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        late = next(ln for ln in code["late"].splitlines() if "late(" in ln)
+        assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+    if prog == "structval_floats" and opt != "O0":
+        assert "a1.x * a2" in code["scl"] and "a1.f" in code["usefi"], code
