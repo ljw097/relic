@@ -1179,7 +1179,7 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
     if stack:
         from .stack import Frame, _build_spoff
         frame = Frame(arch, _build_spoff(fn, arch))
-        vals = list(_stack_values(b, k, s, frame, arch, stack, set(), [8] * len(stack)))   # (consumed below)
+        vals = list(_stack_values(b, k, s, frame, arch, stack, set(), [arch.bits // 8] * len(stack)))   # (consumed below)
         got = dict(zip(stack, vals))
 
     def value(loc, bits: int, fl: bool):
@@ -1234,6 +1234,13 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             continue
         from .fpabi import is_fp_reg
         fl = isinstance(prm.loc, str) and is_fp_reg(prm.loc)
+        if prm.lane:                        # (ARM VFP s3: the high half of d1)
+            v = uses.get(prm.loc)
+            if v is None:
+                return False
+            fargs.append((len(args), 32))
+            args.append(Extract(v, prm.lane, 32))
+            continue
         v = value(prm.loc, 32 if an.resolve_type(prm.ctype).strip() == "float" else 64, fl)
         if v is None:
             return False
@@ -1241,7 +1248,7 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             fargs.append((len(args), v.bits))
         args.append(v)
     if got and not any(isinstance(a, Intrinsic) and a.name.startswith(STRUCT_COPY) for a in args):
-        list(_stack_values(b, k, s, frame, arch, sorted(got), consumed, [8] * len(got)))  # (stores: arguments)
+        list(_stack_values(b, k, s, frame, arch, sorted(got), consumed, [arch.bits // 8] * len(got)))  # (stores: arguments)
     s.call = Call(s.call.target, tuple(args), s.call.bits, tuple(fargs))
     s.struct_result = bool(p.ret_pieces) or p.ret_memory      # (the C writer shows it as one: see emit)
     regs = [loc for loc in p.locs() if isinstance(loc, str)]

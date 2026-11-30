@@ -44,6 +44,7 @@ class Param:
     loc: str | int | None = None                        # a scalar: its register / stack offset
     ref: str | int | None = None    # a struct passed by reference (AArch64 over 16 bytes, Win64 not
                                     # 1/2/4/8): the register, or stack offset, of its address
+    lane: int = 0           # a scalar in the high bits of its register (ARM VFP `s3`: d1's bits 32-63)
 
     @property
     def is_struct(self) -> bool:
@@ -139,7 +140,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -388,6 +389,128 @@ def _plan_win64(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
     return out
 
 
+def _arm_words(st: _Struct, locs: list) -> list[Piece] | None:
+    """32-bit ARM: a struct's 4-byte words, each in the next of `locs` (a core register or a
+    stack offset): a word holding one 32-bit field is that field, else its bits. None: an
+    8-byte field (it would span two words)."""
+    if any(b > 8 or b == 8 and o % 8 for o, b, _, _ in st.fields):
+        return None
+    out = []
+    for k, loc in enumerate(locs):
+        e = 4 * k
+        inside = [f for f in st.fields if e <= f[0] < e + 4 or f[0] < e < f[0] + f[1]]    # (an 8-byte one: both)
+        if len(inside) == 1 and inside[0][0] == e and inside[0][1] == 4 and inside[0][2] not in _FLOATS:
+            o, b, ct, name = inside[0]
+            out.append(Piece(loc, e, name, 32, False, ct))
+        elif inside:
+            out.append(Piece(loc, e, None, min(32, (st.size - e) * 8), False, ""))
+    return out
+
+
+def _vfp_alloc(free: list, count: int, align: int) -> int | None:
+    """AAPCS-VFP: the first run of `count` free s registers starting at a multiple of `align`
+    (back-filling the gaps a double left), taken; its first s register, or None (and then no
+    more VFP arguments: the caller marks all used)."""
+    for k in range(0, len(free) - count + 1, align):
+        if all(free[k:k + count]):
+            for j in range(k, k + count):
+                free[j] = False
+            return k
+    return None
+
+
+def _vfp_pieces(st: _Struct, first: int) -> list[Piece] | None:
+    """An HFA starting at s register `first`: a double each in its d register; floats two to a
+    d register (its 32-bit lanes), one alone in the low half. None: one that starts in a high half."""
+    t = hfa(st)
+    if t == "double":
+        return [Piece(f"d{first // 2 + k}", o, name, 64, True, ct) for k, (o, b, ct, name) in enumerate(st.fields)]
+    if first % 2:
+        return None
+    out = []
+    for k in range(0, len(st.fields), 2):
+        pair = st.fields[k:k + 2]
+        reg = f"d{(first + k) // 2}"
+        if len(pair) == 2:
+            out.append(Piece(reg, pair[0][0], None, 64, True, ""))
+        else:
+            o, b, ct, name = pair[0]
+            out.append(Piece(reg, o, name, 32, True, ct))
+    return out
+
+
+def _plan_arm(an: "Analysis", params: list, ret: str, structs: list, rst, vfp: bool) -> Plan | None:
+    """AAPCS (32-bit ARM): arguments in 4-byte words, r0-r3 then the stack; a struct takes as
+    many words as it needs and may start in registers and end on the stack. With hard float
+    (VFP) a float / double, or an HFA, goes in the s / d registers (back-filling). A struct
+    result of up to 4 bytes comes back in r0 (an HFA in s0-s3 / d0-d3), any other through a
+    pointer the caller passes first, in r0."""
+    rs = ["r0", "r1", "r2", "r3"]
+    free = [True] * 16                  # s0-s15 (d0-d7)
+    out = Plan([], ret, ret_ptr="r0")
+    stack = 0
+    if rst is not None:
+        if vfp and hfa(rst) is not None:
+            pieces = _vfp_pieces(rst, 0)
+            if pieces is None:
+                return None
+            out.ret_pieces = pieces
+        elif rst.size <= 4:
+            pieces = _arm_words(rst, ["r0"])
+            if pieces is None:
+                return None
+            out.ret_pieces = pieces
+        else:
+            out.ret_memory = True
+            rs.pop(0)
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if vfp and ct in _FLOATS:
+                k = _vfp_alloc(free, 2 if ct == "double" else 1, 2 if ct == "double" else 1)
+                if k is None:
+                    return None         # (on the stack: the usual parameters)
+                out.params.append(Param(t, loc=f"d{k // 2}", lane=32 * (k % 2)))
+                continue
+            if ct in _FLOATS or ct in ("long long", "unsigned long long", "int64_t", "uint64_t", "long double"):
+                return None             # (8-byte integers and soft floats in register pairs: the usual parameters)
+            if rs:
+                out.params.append(Param(t, loc=rs.pop(0)))
+            else:
+                out.params.append(Param(t, loc=stack))
+                stack += 4
+            continue
+        if vfp and hfa(st) is not None:
+            k = _vfp_alloc(free, len(st.fields) * (2 if hfa(st) == "double" else 1), 2 if hfa(st) == "double" else 1)
+            if k is None:
+                return None             # (an HFA on the stack: not handled)
+            pieces = _vfp_pieces(st, k)
+            if pieces is None:
+                return None
+            out.params.append(Param(t, pieces))
+            continue
+        if st.align > 8:
+            return None
+        if st.align == 8:               # (8-byte aligned: from an even register, an 8-aligned stack word)
+            if len(rs) % 2:
+                rs.pop(0)
+            if not rs:
+                stack += stack % 8
+        words = (st.size + 3) // 4
+        locs = []
+        for _ in range(words):
+            if rs:
+                locs.append(rs.pop(0))
+            else:
+                locs.append(stack)
+                stack += 4
+        pieces = _arm_words(st, locs)
+        if pieces is None:
+            return None
+        out.params.append(Param(t, pieces))
+    return out
+
+
 def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | None:
     """`plan` for a prototype ({"ret", "params", "variadic"}, as `user_types["prototypes"]` keeps
     them)."""
@@ -407,6 +530,8 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_riscv(an, params, ret, structs, rst)
     if arch.name == "x64-win":
         return _plan_win64(an, params, ret, structs, rst)
+    if arch.name.startswith("arm-aapcs"):
+        return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
     ints, sses = list(_INT_REGS), list(_SSE_REGS)
     out = Plan([], ret)
     if rst is not None:
@@ -463,6 +588,10 @@ def _a64(an: "Analysis") -> bool:
     return an.bin.arch == "arm64"
 
 
+def _arm(an: "Analysis") -> bool:
+    return an.bin.arch == "arm"
+
+
 def _win(an: "Analysis") -> bool:
     return an.bin.arch == "x64" and an.bin.format in ("PE", "COFF")
 
@@ -482,8 +611,17 @@ def part_fields(an: "Analysis", name: str, n: int) -> list[list[tuple[int, int, 
     st = struct_of(an, f"struct {name}")
     if st is None:
         return None
-    if (_a64(an) and hfa(st) is not None or _rv(an) and _rv_fp(st)) and len(st.fields) == n:
+    if (_a64(an) and hfa(st) is not None or _rv(an) and _rv_fp(st) or _arm(an) and hfa(st) == "double") and \
+            len(st.fields) == n:
         return [[(0, b * 8, ct)] for _, b, ct, _ in st.fields]
+    if _arm(an) and hfa(st) == "float" and (len(st.fields) + 1) // 2 == n:
+        return [[((o - st.fields[k][0]) * 8, b * 8, ct) for o, b, ct, _ in st.fields[k:k + 2]]
+                for k in range(0, len(st.fields), 2)]
+    if _arm(an):
+        # (the words that hold something, as _arm_words gives them pieces: padding has none)
+        words = [e for e in range(0, st.size, 4) if any(o <= e < o + b or e <= o < e + 4 for o, b, _, _ in st.fields)]
+        if len(words) == n:
+            return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 4] for e in words]
     if _a64(an) or _rv(an) or _win(an):
         eights = list(range(0, st.size, 8))
         if len(eights) == n:
@@ -504,6 +642,9 @@ def part_floats(an: "Analysis", name: str, n: int) -> list[bool]:
         return [False] * n
     if _win(an):
         return [False] * n
+    if _arm(an):
+        return [hfa(st) == "double" and len(st.fields) == n or
+                hfa(st) == "float" and (len(st.fields) + 1) // 2 == n] * n
     if _rv(an):
         if _rv_fp(st) and len(st.fields) == n:
             return [ct in _FLOATS for _, _, ct, _ in st.fields]

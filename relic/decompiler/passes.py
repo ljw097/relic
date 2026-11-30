@@ -191,6 +191,22 @@ def _negation(x: Expr, y: Expr) -> bool:
     return _same_cond(x, _not(y)) or _same_cond(_not(x), y)
 
 
+def _no_bits(t: Expr, m: int) -> bool:
+    """`t` has none of the bits of mask `m` set (provably)."""
+    if isinstance(t, Const):
+        return not t.value & m
+    if isinstance(t, BinOp) and t.op == "&":
+        return any(isinstance(k, Const) and not k.value & m for k in (t.a, t.b)) or \
+            _no_bits(t.a, m) or _no_bits(t.b, m)
+    if isinstance(t, BinOp) and t.op in ("|", "^"):
+        return _no_bits(t.a, m) and _no_bits(t.b, m)
+    if isinstance(t, BinOp) and t.op == "<<" and isinstance(t.b, Const):
+        return not (m >> t.b.value) & mask(t.bits) or _no_bits(t.a, m >> t.b.value)
+    if isinstance(t, Cast) and t.kind == "zext":
+        return not m & mask(t.a.bits) or _no_bits(t.a, m)
+    return False
+
+
 def _simp_extract(e: Extract) -> Expr:
     """Bits [lo, lo+w) of a value built from parts (ARM `s15`, the high half of a `d7` that a
     write of `s14` / `s15` merged): the part that supplies those bits."""
@@ -301,6 +317,15 @@ def _simp_node(e: Expr) -> Expr:
             kb = Const(k.value, 1)
             inner = Ite(e.cond, kb, x.a, 1) if k is e.a else Ite(e.cond, x.a, kb, 1)
             return Cast("zext", _simp_node(inner), e.bits)
+    if isinstance(e, BinOp) and e.op == "&" and isinstance(e.b, Const) and isinstance(e.a, BinOp) and \
+            e.a.op in ("|", "^"):
+        # (x & K | y) & M == y & M when K and M share no bits: a register merged lane by lane
+        # (ARM `vmov s3, r1` into d1, then `vmov s2, r0`) loses what was there before
+        m = e.b.value
+        if _no_bits(e.a.a, m) and _droppable(e.a.a):
+            return BinOp("&", e.a.b, e.b, e.bits)
+        if _no_bits(e.a.b, m) and _droppable(e.a.b):
+            return BinOp("&", e.a.a, e.b, e.bits)
     if isinstance(e, BinOp):
         a, b, op, w = e.a, e.b, e.op, e.bits
         z = lambda x: isinstance(x, Const) and x.value == 0

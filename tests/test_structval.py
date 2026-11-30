@@ -439,3 +439,21 @@ def test_cross_aarch64_programs_recompile(prog, opt, tmp_path):
         assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
     if prog == "structval_floats" and opt != "O0":
         assert "a1.x * a2" in code["scl"] and "a1.f" in code["usefi"], code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_arm_hardfloat_recompiles(prog, opt, tmp_path):
+    """AAPCS-VFP (32-bit ARM, armhf): structs in 4-byte words from r0 on and past r3 on the stack
+    (one may straddle both), an 8-byte field in an even register pair, HFAs in s / d registers
+    with back-filling (a float argument after a three-float HFA is s3, d1's high half), a
+    result of more than 4 bytes through r0 -- built again and run under qemu."""
+    cc, qemu = shutil.which("arm-linux-gnueabihf-gcc"), shutil.which("qemu-arm")
+    if cc is None or qemu is None or not os.path.isdir("/usr/arm-linux-gnueabihf"):
+        pytest.skip("needs arm-linux-gnueabihf-gcc and qemu-arm")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/arm-linux-gnueabihf"], opt, prog, tmp_path)
+    if prog == "structval":
+        sig = next(ln for ln in code["scale"].splitlines() if "scale(" in ln)
+        assert sig == "double scale(struct mix a1, int a2)" and "a1.tag" in code["scale"], code["scale"]
+    if prog == "structval_floats":
+        assert next(ln for ln in code["scl"].splitlines() if "scl(" in ln) == "struct v3f scl(struct v3f a1, float a2)"

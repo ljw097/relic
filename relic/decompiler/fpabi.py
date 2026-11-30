@@ -175,6 +175,9 @@ def fp_return(an: "Analysis", func: "Function") -> int | None:
     if p is not None and an.resolve_type(p.ret).strip() not in ("float", "double"):
         c[func.addr] = None                     # (its prototype says what it returns: a struct, ...)
         return None
+    if p is not None:                           # (and a float is that wide: ARM's s0 is half of d0)
+        c[func.addr] = 32 if an.resolve_type(p.ret).strip() == "float" else 64
+        return c[func.addr]
     busy = _cache(an, "busy")
     c[func.addr] = None                         # recursion guard
     busy[func.addr] = True
