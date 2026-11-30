@@ -1196,12 +1196,13 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             return False
         args.append(uses[p.ret_ptr])
     for prm in p.params:
-        if prm.ref is not None:             # by reference (AArch64): the struct the pointer points to
-            if prm.ref not in uses:
+        if prm.ref is not None:             # by reference (AArch64, Win64): the struct the pointer points to
+            ptr = got.get(prm.ref) if isinstance(prm.ref, int) else uses.get(prm.ref)
+            if ptr is None:
                 return False
             from .aggabi import struct_of
             st = struct_of(an, prm.ctype)
-            args.append(Intrinsic(STRUCT_COPY + an.resolve_type(prm.ctype).strip()[7:].strip(), (uses[prm.ref],),
+            args.append(Intrinsic(STRUCT_COPY + an.resolve_type(prm.ctype).strip()[7:].strip(), (ptr,),
                                   st.size * 8 if st is not None else 64))
             continue
         if prm.is_struct and isinstance(prm.pieces[0].loc, int):

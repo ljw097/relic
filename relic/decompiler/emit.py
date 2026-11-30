@@ -154,6 +154,14 @@ def float_ctype(bits: int) -> str:
     return {32: "float", 80: "long double"}.get(bits, "double")
 
 
+def _c_ident(name: str) -> str:
+    """A symbol as a C identifier: gcc's clones (`f.constprop.0`, `f.isra.0`, `f.part.1`) and
+    function-local statics (`buf.0`) with `_` for the dots."""
+    if not re.fullmatch(r"[A-Za-z_][\w.$?\-]*", name):
+        return name             # (C++ `ns::f`, an Objective-C method `-[Cls sel:]`: as they are)
+    return re.sub(r"[.$?\-]", "_", name)
+
+
 def _mem_type(bits: int) -> str:
     """The type memory of this width is read as when nothing says more: an integer, but ten bytes
     can only be an x87 long double."""
@@ -819,6 +827,7 @@ class CWriter:
                             if m:
                                 self.stack_structs[a.offset] = (name, int(m.group(1)))
         self.base_fields: dict[str, tuple[str, int]] = {}      # a struct's own slot read as its first field
+        self.float_fields: dict[str, tuple[str, int]] = {}     # slot shown as a float field -> (type, bits)
         self.stack_puns: dict[str, tuple[str, int, int]] = {}  # inner slot -> (struct slot, offset, bits)
         self.struct_slots: set[str] = set()                     # the stack structs' own slots
         for base, (name, size) in self.stack_structs.items():
@@ -828,13 +837,17 @@ class CWriter:
                 continue
             # the fields at each offset, an array's elements each (`w[1]`)
             at: dict[int, tuple[str, int]] = {}
+            ctypes_at: dict[int, str] = {}
             for key, spec in entry.get("layout", {}).items():
                 off, bits = int(key, 16), spec[0]
                 count = spec[2] if len(spec) > 2 and isinstance(spec[2], int) else 1
                 label = entry.get("fields", {}).get(f"f_{off:x}", f"f_{off:x}")
                 for k in range(max(count, 1)):
                     at[off + k * bits // 8] = (label if count == 1 else f"{label}[{k}]", bits)
+                    ctypes_at[off + k * bits // 8] = spec[1] or ""
             self.struct_slots.add(base_slot.name())
+            if ctypes_at.get(0) in ("float", "double"):
+                self.float_fields[base_slot.name()] = (ctypes_at[0], at[0][1])
             if 0 in at:
                 self.base_fields[base_slot.name()] = at[0]
                 self._field_float(base_slot.name(), entry, 0, at[0][1], base_slot.width * 8)
@@ -846,6 +859,8 @@ class CWriter:
                 f = at.get(rel)
                 if f is not None and f[1] == sl.width * 8:
                     self.stack_fields[sl.name()] = f"{base_slot.name()}.{f[0]}"
+                    if ctypes_at.get(rel) in ("float", "double"):
+                        self.float_fields[sl.name()] = (ctypes_at[rel], f[1])
                     self._field_float(sl.name(), entry, rel, f[1], sl.width * 8)
                 elif sl.kind == "local":
                     # a word of the struct that is not one field (copied a word at a time): its
@@ -918,7 +933,7 @@ class CWriter:
         if n and "(" in n:                      # demangled C++: `Cls::method(int)` -> `Cls::method`
             from ..demangle import short_name
             n = short_name(n)
-        return base_name(n) if n else None
+        return _c_ident(base_name(n)) if n else None
 
     def _user_format(self, c: Const) -> str | None:
         """The number as the user chose to show it (H / R / B on the number), keyed by the value as shown."""
@@ -1203,6 +1218,17 @@ class CWriter:
             fw = 32 if w == 32 else 80 if w == 80 and e.bits == 80 else 64    # (a double where a long double goes)
             v = literal(e.value & ((1 << fw) - 1), fw)
             return f"({v})" if v.startswith("-") and prec > PREC_UNARY else v
+        v = e.a if isinstance(e, Cast) and e.kind == "low" and isinstance(e.a, (Var, StackVar)) else e
+        if isinstance(v, (Var, StackVar)) and w in (32, 64) and v.bits >= w and not self._lv_float(v) and \
+                v.name not in self.__dict__.get("agg_fields", {}) and \
+                v.name not in self.__dict__.get("stack_fields", {}) and \
+                v.name not in self.__dict__.get("base_fields", {}) and \
+                v.name not in self.__dict__.get("stack_puns", {}):
+            t = self.types.get(v.name)
+            if t is None or not (t.ptr or t.base.startswith("struct ")):
+                # an integer variable read as a float: its bits are one (conversions are sitofp)
+                text = f"*({float_ctype(w)} *)&{self.vname(v.name)}"
+                return f"({text})" if prec > PREC_UNARY else text
         if isinstance(e, Load) and e.bits in (32, 64, 80):
             from .fpconst import _ro_value
             c = _ro_value(self.an, e)
@@ -1213,6 +1239,8 @@ class CWriter:
             raw = f"*({int_type(e.bits)} *)"
             if text.startswith(raw):
                 text = f"*({ft} *)" + text[len(raw):]
+            elif text.startswith(f"(({int_type(e.bits)} *)"):     # (`((int64_t *)&v)[1]`: a double there)
+                text = f"(({ft} *)" + text[len(f"(({int_type(e.bits)} *)"):]
             return f"({text})" if prec > PREC_UNARY and text.startswith("*") else text
         return self.expr(e, prec)
 
@@ -1456,7 +1484,10 @@ class CWriter:
                 if own is not None and own[0] == name:
                     return self.expr(a)[1:], PREC_POSTFIX
                 return f"*(struct {name} *){self.expr(a, PREC_UNARY)}", PREC_UNARY
-            return f"*{self.expr(a, PREC_UNARY)}", PREC_UNARY
+            t = self.types.get(a.name) if isinstance(a, (Var, StackVar)) else None
+            if t is not None and t.ptr == 1 and t.base == f"struct {name}":
+                return f"*{self.expr(a, PREC_UNARY)}", PREC_UNARY
+            return f"*(struct {name} *){self.expr(a, PREC_UNARY)}", PREC_UNARY
         if isinstance(e, Intrinsic):
             name = _sse_name(e.name, e.bits) or f"__{e.name}"
             return f"{name}({', '.join(self.expr(a) for a in e.args)})", PREC_POSTFIX
@@ -1474,7 +1505,17 @@ class CWriter:
             rest = ir.Call(c.target, c.args[1:], c.bits, tuple((k - 1, w) for k, w in c.fargs if k))
             dst = c.args[0] if c.args else None
             target = self.expr(dst)
-            lhs = target[1:] if target.startswith("&") else f"*{self.expr(dst, PREC_UNARY)}"
+            ret = self.an.resolve_type(plan.ret).strip()
+            own = self.__dict__.get("stack_structs", {}).get(dst.offset) if isinstance(dst, StackAddr) else None
+            if target.startswith("&") and (own is not None and f"struct {own[0]}" == ret or
+                                           not isinstance(dst, StackAddr)):
+                lhs = target[1:]
+            elif isinstance(dst, StackAddr) and target.startswith("&"):
+                lhs = f"*({ret} *){target}"         # (a local of another type: its bytes)
+            elif isinstance(dst, StackAddr):        # (a place reused for several types: its bytes)
+                lhs = f"*({self.an.resolve_type(plan.ret).strip()} *){self.expr(dst, PREC_UNARY)}"
+            else:
+                lhs = f"*{self.expr(dst, PREC_UNARY)}"
             return f"{lhs} = {self.call(rest)};"
         return f"{self.vname(base)} = {self.call(c)};"
 
@@ -1960,6 +2001,9 @@ class CWriter:
                     return f"{lhs}{src.op}{src.op};"
                 name = self._enum_text(s.dst, b) if src.op in ("&", "|", "^") else None
                 return f"{lhs} {BIN[src.op][0]}= {name or self.expr(b)};"
+            moved = self._bit_move(s.dst, src, lhs)
+            if moved is not None:
+                return moved
             if self._float_var(s.dst):
                 return f"{lhs} = {self.fexpr(src, 0, s.dst.bits if s.dst.bits in (32, 64, 80) else None)};"
             name = self._enum_text(s.dst, _bare(src))
@@ -1971,9 +2015,23 @@ class CWriter:
             if bf is not None:
                 return ", ".join(t.rstrip(";") for t in bf) + ";"
             name = self._enum_text(ir.Load(s.dst, s.bits), _bare(s.src))
-            return f"{self.mem(s.dst, s.bits)} = {name or self.expr(s.src)};"
+            lhs = self.mem(s.dst, s.bits)
+            src = self._unwrap_float(s.src)
+            if name is None and s.bits in (32, 64) and src.bits == s.bits and \
+                    (self._float_var(src) or is_float_expr(src)):
+                # a float stored whole into memory typed as an integer: its bits, not the number
+                raw = f"*({_mem_type(s.bits)} *)"
+                if lhs.startswith(raw):
+                    return f"*({float_ctype(s.bits)} *){lhs[len(raw):]} = {self.fexpr(src, 0, s.bits)};"
+                raw = f"(({_mem_type(s.bits)} *)"
+                if lhs.startswith(raw):
+                    return f"(({float_ctype(s.bits)} *){lhs[len(raw):]} = {self.fexpr(src, 0, s.bits)};"
+            return f"{lhs} = {name or self.expr(s.src)};"
         if isinstance(s, CallStmt) and id(s) in self.agg_calls:
             return self._agg_call_stmt(s)
+        if isinstance(s, CallStmt) and not s.defs and self.an.bin.format in ("PE", "COFF") and \
+                base_name(self._callee_name(s.call) or "") == "__main" and self._is_main():
+            return None             # (MinGW's static constructors, run first thing in main)
         if isinstance(s, CallStmt):
             text = self.call(s.call)
             from .fpabi import callee_ret
@@ -1991,6 +2049,39 @@ class CWriter:
         if isinstance(s, Unknown):
             return f'__asm("{s.text}");'
         return f"/* {s} */"
+
+    def _lv_float(self, e: Expr) -> bool:
+        """A variable, or a stack struct's float field, that holds a float / double."""
+        if not isinstance(e, (Var, StackVar)):
+            return False
+        if e.name in self.ftypes:
+            return True
+        f = self.__dict__.get("float_fields", {}).get(e.name)
+        return f is not None and f[1] == e.bits
+
+    def _bit_move(self, dst: Expr, src: Expr, lhs: str) -> str | None:
+        """An integer variable copied into a float place, or a float into an integer variable: the
+        bits move (the IR converts only with sitofp / fptosi), as `*(double *)&v`."""
+        if dst.bits not in (32, 64) or not isinstance(dst, (Var, StackVar)):
+            return None
+        bare = self._unwrap_float(src)
+        dst_f = self._lv_float(dst)
+        if dst_f and isinstance(bare, (Var, StackVar)) and bare.bits == dst.bits and not self._lv_float(bare):
+            t = self.types.get(bare.name)
+            if t is not None and (t.ptr or t.base.startswith("struct ")):
+                return None
+            if bare.name in self.__dict__.get("agg_fields", {}) or bare.name in self.__dict__.get("stack_puns", {}):
+                return None
+            return f"{lhs} = *({float_ctype(dst.bits)} *)&{self.vname(bare.name)};"
+        src_f = self._lv_float(bare) or is_float_expr(bare)
+        if not dst_f and src_f and bare.bits == dst.bits and dst.name not in self.__dict__.get("agg_fields", {}):
+            t = self.types.get(dst.name)
+            if t is not None and (t.ptr or t.base.startswith("struct ")):
+                return None
+            if lhs.startswith("*(") or not re.fullmatch(r"[\w.\[\]]+", lhs):
+                return None
+            return f"*({float_ctype(dst.bits)} *)&{lhs} = {self.fexpr(bare, 0, dst.bits)};"
+        return None
 
     def _implicit(self, dst: Expr, src: Expr) -> bool:
         """Assignment converts integers implicitly: `int64_t x = (int64_t)i` -> `x = i`."""
@@ -2134,6 +2225,7 @@ class CWriter:
         if "(" in name:
             from ..demangle import short_name
             name = short_name(name)
+        name = _c_ident(name)
         params = []
         plan = self._agg
         spelled_agg = (self.an.user_types.get("prototypes", {}).get(name) or {}).get("spelled") if plan else None

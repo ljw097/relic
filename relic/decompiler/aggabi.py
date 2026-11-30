@@ -42,7 +42,8 @@ class Param:
     ctype: str              # C type as the prototype spells it
     pieces: list[Piece] = field(default_factory=list)   # a struct by value: where its parts are
     loc: str | int | None = None                        # a scalar: its register / stack offset
-    ref: str | None = None  # a struct passed by reference (AArch64, over 16 bytes): the register
+    ref: str | int | None = None    # a struct passed by reference (AArch64 over 16 bytes, Win64 not
+                                    # 1/2/4/8): the register, or stack offset, of its address
 
     @property
     def is_struct(self) -> bool:
@@ -141,7 +142,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -325,6 +326,63 @@ def _plan_riscv(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
     return out
 
 
+def _win64_in_reg(st: _Struct) -> bool:
+    """Win64: a struct of 1, 2, 4 or 8 bytes travels in one integer register (as its bits, even
+    floats); any other size by reference."""
+    return st.size in (1, 2, 4, 8)
+
+
+def _win64_piece(st: _Struct, loc) -> Piece | None:
+    """The register (or stack word) holding a struct of 1, 2, 4 or 8 bytes. None: a float there
+    (its bits in an integer register: not shown as a struct)."""
+    if any(ct in _FLOATS or ct == "long double" for _, _, ct, _ in st.fields):
+        return None
+    if len(st.fields) == 1 and st.fields[0][0] == 0:
+        o, b, ct, name = st.fields[0]
+        return Piece(loc, 0, name, b * 8, False, ct)
+    return Piece(loc, 0, None, st.size * 8, False, "")
+
+
+def _plan_win64(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """Microsoft x64: each argument takes the next of four slots (rcx, rdx, r8, r9, or xmm0-3 for
+    a float), then a stack word; a struct of 1, 2, 4 or 8 bytes as an integer, any other by
+    reference (a pointer to a copy the caller makes). A struct result of 1, 2, 4 or 8 bytes
+    comes back in rax, any other through a pointer the caller passes first, in rcx."""
+    ints, fps = ["rcx", "rdx", "r8", "r9"], ["xmm0", "xmm1", "xmm2", "xmm3"]
+    out = Plan([], ret, ret_ptr="rcx")
+    slot = 0
+    if rst is not None:
+        if _win64_in_reg(rst):
+            piece = _win64_piece(rst, "rax")
+            if piece is None:
+                return None
+            out.ret_pieces = [piece]
+        else:
+            out.ret_memory = True
+            slot = 1
+    for t, st in zip(params, structs):
+        reg = slot < 4
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct == "long double":
+                return None
+            if reg:
+                out.params.append(Param(t, loc=(fps if ct in _FLOATS else ints)[slot]))
+            elif ct in _FLOATS:
+                return None             # (a float on the stack: not handled)
+            else:
+                out.params.append(Param(t, loc=(slot - 4) * 8))
+        elif _win64_in_reg(st):
+            piece = _win64_piece(st, ints[slot] if reg else (slot - 4) * 8)
+            if piece is None:
+                return None
+            out.params.append(Param(t, [piece]))
+        else:
+            out.params.append(Param(t, ref=ints[slot] if reg else (slot - 4) * 8))
+        slot += 1
+    return out
+
+
 def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | None:
     """`plan` for a prototype ({"ret", "params", "variadic"}, as `user_types["prototypes"]` keeps
     them)."""
@@ -342,6 +400,8 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_aapcs(an, params, ret, structs, rst)
     if arch.name == "riscv64-lp64d":
         return _plan_riscv(an, params, ret, structs, rst)
+    if arch.name == "x64-win":
+        return _plan_win64(an, params, ret, structs, rst)
     if any(st is not None and packed(st) for st in structs + [rst]):
         return None             # (see `packed`: the usual parameters then)
     ints, sses = list(_INT_REGS), list(_SSE_REGS)
@@ -400,6 +460,10 @@ def _a64(an: "Analysis") -> bool:
     return an.bin.arch == "arm64"
 
 
+def _win(an: "Analysis") -> bool:
+    return an.bin.arch == "x64" and an.bin.format in ("PE", "COFF")
+
+
 def _rv(an: "Analysis") -> bool:
     return an.bin.arch == "riscv64"
 
@@ -417,7 +481,7 @@ def part_fields(an: "Analysis", name: str, n: int) -> list[list[tuple[int, int, 
         return None
     if (_a64(an) and hfa(st) is not None or _rv(an) and _rv_fp(st)) and len(st.fields) == n:
         return [[(0, b * 8, ct)] for _, b, ct, _ in st.fields]
-    if _a64(an) or _rv(an):
+    if _a64(an) or _rv(an) or _win(an):
         eights = list(range(0, st.size, 8))
         if len(eights) == n:
             return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 8] for e in eights]
@@ -434,6 +498,8 @@ def part_floats(an: "Analysis", name: str, n: int) -> list[bool]:
     passed in registers, its fields when passed on the stack."""
     st = struct_of(an, f"struct {name}")
     if st is None:
+        return [False] * n
+    if _win(an):
         return [False] * n
     if _rv(an):
         if _rv_fp(st) and len(st.fields) == n:

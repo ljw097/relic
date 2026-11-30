@@ -204,22 +204,52 @@ def test_a_register_read_back_a_byte_at_a_time_is_one_variable(tmp_path):
     assert subprocess.run([str(tmp_path / "re"), "x", "y"], capture_output=True, text=True).stdout == want
 
 
-def test_other_abis_get_no_misplaced_types(tmp_path):
-    """Win64 (MinGW): structs by value are not shown there yet, and the prototype must not type
-    the registers by position either -- `make`'s first register is its hidden result pointer,
-    not `long n`."""
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed"])
+def test_win64_recompiles(prog, opt, tmp_path):
+    """Microsoft x64 (MinGW): a struct of 1, 2, 4 or 8 bytes in one integer register, any other
+    by reference to the caller's copy (in a register or, fifth and on, on the stack), a result
+    of any other size through the pointer in rcx. Windows' `long` is 32 bits, so the program is
+    built with `long long` where it says `long`; the pseudocode, built for Linux, prints what the
+    program built for Linux prints (the output does not depend on the ABI; wine is not needed)."""
     cc = shutil.which("x86_64-w64-mingw32-gcc")
-    if cc is None:
+    if cc is None or shutil.which("gcc") is None:
         pytest.skip("needs x86_64-w64-mingw32-gcc")
-    exe = str(tmp_path / "sv.exe")
-    subprocess.run([cc, "-O1", "-o", exe, SRC], check=True)
+    funcs = _PROGRAMS[prog]
+    src, hdr = (os.path.join(HERE, "src", f"{prog}.{x}") for x in ("c", "h"))
+
+    def ll(t):
+        return re.sub(r"\blong\b", "long long", t).replace("%ld", "%lld")
+    with open(hdr) as fp:
+        header = ll(fp.read())
+    (tmp_path / os.path.basename(hdr)).write_text(header)
+    with open(src) as fp:
+        (tmp_path / "w.c").write_text(ll(fp.read()))
+    exe = str(tmp_path / "w.exe")
+    subprocess.run([cc, "-D__USE_MINGW_ANSI_STDIO=0", f"-{opt}", "-fno-inline", "-fno-tree-vectorize", "-o", exe,
+                    str(tmp_path / "w.c")], check=True, capture_output=True)
+    native = str(tmp_path / "native")
+    subprocess.run(["gcc", f"-{opt}", "-fno-inline", "-o", native, src, "-lm"], check=True, capture_output=True)
     an = analyze(exe)
-    with open(HDR) as fp:
-        an.import_header(fp.read())
-    code = decompile(an, an.function_by_name("make")).text
-    sig = next(ln for ln in code.splitlines() if "make(" in ln)
-    assert "long a1" not in sig and "struct big" not in sig, code
-    assert "no struct" not in decompile(an, an.function_by_name("add")).text
+    an.import_header(header)
+    code = {f: decompile(an, an.function_by_name(f)).text for f in funcs}
+    if prog == "structval":
+        sig = {f: next(ln for ln in code[f].splitlines() if f + "(" in ln) for f in ("make", "late", "add")}
+        assert sig["make"] == "struct big make(long long a1)", code["make"]
+        assert sig["add"] == "struct pt add(struct pt a1, struct pt a2)"
+        assert sig["late"].endswith("struct q a6, struct q a7)"), code["late"]
+        assert "return *result;" in code["make"] and "__main" not in code["main"]
+    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in funcs]
+    re_c = tmp_path / "re.c"
+    re_c.write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
+                    + header + "\n" + "\n".join(body))
+    out = str(tmp_path / "re")
+    r = subprocess.run(["gcc", "-w", "-o", out, str(re_c), "-lm"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + re_c.read_text()
+    for args in ([], ["x"], ["x", "y", "z", "w"]):
+        want = subprocess.run([native, *args], capture_output=True, text=True).stdout
+        got = subprocess.run([out, *args], capture_output=True, text=True).stdout
+        assert got == want and want, re_c.read_text()
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
