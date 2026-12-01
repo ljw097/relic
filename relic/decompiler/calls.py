@@ -189,6 +189,11 @@ def pointer_params(an: "Analysis", arch: ArchInfo, target: int) -> dict[int, str
                 if t and t.endswith("*"):
                     note(entry(uses.get(r)), t)
         elif isinstance(st.call.target, Const) and st.call.target.value != target:
+            # (asked only when one of this function's own parameters is handed on: asking a
+            # callee asks all of its callees in turn)
+            handed = [entry(uses.get(r)) for r in regs]
+            if not any(h is not None and (h not in out or out[h] == "void *") for h in handed):
+                continue
             callee = an.functions.get(st.call.target.value)
             if callee is not None and not callee.is_import and not fp_params(an, arch, callee.addr):
                 for k, t in pointer_params(an, arch, callee.addr).items():
@@ -396,6 +401,7 @@ def _compute_livein(an: "Analysis", arch: ArchInfo, target: int, prefix: bool = 
     # Phis are followed only from such real uses (clobbered registers merge at joins).
     phis: dict[Var, Phi] = {}
     used: set[Var] = set()
+    internal: list = []             # calls of internal functions (see below)
     passed: set[str] = set()        # argument registers handed on to a call as they came in
     moved: set[str] = set()         # ... or moved into another argument register a callee takes
     # a function returning a float does not return the integer register: its `return` (which
@@ -437,21 +443,63 @@ def _compute_livein(an: "Analysis", arch: ArchInfo, target: int, prefix: bool = 
                           and v.name != r}
             elif prefix and isinstance(s.call.target, Const) and s.call.target.value != target:
                 # an internal callee: what it takes as parameters is read here too (a register
-                # moved into its argument register, or handed on as it came in)
+                # moved into its argument register, or handed on as it came in) -- worked out
+                # below, only where that can change the answer
                 callee = an.functions.get(s.call.target.value)
                 if callee is not None and not callee.is_import:
-                    keep = set(_livein_arg_regs(an, arch, callee.addr))
-                    tops += [v for r, v in s.uses if r in keep]
-                    moved |= {v.name for r, v in s.uses if r in keep and isinstance(v, Var) and v.version == 0
-                              and v.name != r}
+                    internal.append((s, callee))
         used |= {x for top in tops for x in walk(top) if isinstance(x, Var)}
-    work = [v for v in used if v in phis]
-    while work:
-        for x in walk(phis[work.pop()]):
-            if isinstance(x, Var) and x not in used:
-                used.add(x)
-                if x in phis:
-                    work.append(x)
+
+    def close(used):
+        work = [v for v in used if v in phis]
+        while work:
+            for x in walk(phis[work.pop()]):
+                if isinstance(x, Var) and x not in used:
+                    used.add(x)
+                    if x in phis:
+                        work.append(x)
+    close(used)
+    if internal:
+        # a callee's parameters matter here only for an argument register this function hands it
+        # that is not known to be read already (a wrapper passing its own on): asking a callee is
+        # asking all of its callees in turn, so the others are not asked
+        argset = set(int_arg_regs(arch))
+        live0 = {v.name for v in used if v.version == 0}
+        real0 = _real_reads(ssa, argset)
+        memo: dict = {}
+
+        def entry_regs(e) -> set[str]:
+            out: set[str] = set()
+            todo, seen = [e], set()
+            while todo:
+                for x in walk(todo.pop()):
+                    if not isinstance(x, Var) or x in seen:
+                        continue
+                    seen.add(x)
+                    if x.version == 0 and x.name in argset:
+                        out.add(x.name)
+                    elif x in phis:
+                        todo.append(phis[x])
+            return out
+        for s, callee in internal:
+            vals = [(r, v) for r, v in s.uses if r in argset]
+            need = False
+            for r, v in vals:
+                k = id(v)
+                if k not in memo:
+                    memo[k] = entry_regs(v)
+                if memo[k] - live0 or isinstance(v, Var) and v.version == 0 and v.name != r and \
+                        v.name in argset and v.name not in real0:
+                    need = True
+                    break
+            if not need:
+                continue
+            keep = set(_livein_arg_regs(an, arch, callee.addr))
+            tops = [v for r, v in s.uses if r in keep]
+            moved |= {v.name for r, v in s.uses if r in keep and isinstance(v, Var) and v.version == 0
+                      and v.name != r}
+            used |= {x for top in tops for x in walk(top) if isinstance(x, Var)}
+        close(used)
     livein = {v.name for v in used if v.version == 0}
     if not prefix:
         return livein & set(int_arg_regs(arch))
