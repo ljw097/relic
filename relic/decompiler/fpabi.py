@@ -175,6 +175,9 @@ def fp_return(an: "Analysis", func: "Function") -> int | None:
     if p is not None and an.resolve_type(p.ret).strip() not in ("float", "double"):
         c[func.addr] = None                     # (its prototype says what it returns: a struct, ...)
         return None
+    if p is not None:                           # (and a float is that wide: ARM's s0 is half of d0)
+        c[func.addr] = 32 if an.resolve_type(p.ret).strip() == "float" else 64
+        return c[func.addr]
     busy = _cache(an, "busy")
     c[func.addr] = None                         # recursion guard
     busy[func.addr] = True
@@ -216,6 +219,16 @@ def _fp_return(an, func, arch) -> int | None:
         return _x87_return(an, func, arch)
     if arch.name.startswith("x64") and _x87_leaves_one(an, func, only=80):
         return 80                   # x86-64 returns a long double on the x87 stack, the rest in xmm0
+    # the function must leave a float in xmm0 on every return path, written after any write of
+    # the integer result register: worked out first, from the function alone -- how callers read
+    # the result means lifting every caller, and says nothing when it does not
+    try:
+        fn = _lifted(an, func)
+    except Exception:
+        return None
+    last = _last_writes(an, fn, arch)
+    if last is None:
+        return None
     xr = result_reads(an, func, fp_ret_reg(arch))
     ir_ = result_reads(an, func, arch.ret)
     xmm_w = [r for r in xr if isinstance(r, int)]
@@ -224,22 +237,14 @@ def _fp_return(an, func, arch) -> int | None:
         xmm_w += [64 for r in xr if r == "whole"]
     int_r = [r for r in ir_ if r != "none"]
     ppc_whole = arch.name.startswith("ppc") and any(r == "whole" for r in xr)
-    try:
-        fn = _lifted(an, func)
-    except Exception:
-        return None
     if int_r and not xmm_w and not ppc_whole:
         # callers use the integer result -- unless the function never writes it: a caller that
         # knows so (gcc's -fipa-ra) keeps its own value there across the call
         if not ("whole" in xr and not any(isinstance(d, Reg) and d.name == arch.ret
                                           for s in fn.stmts() for d in stmt_defs(s))):
             return None
-    # the function must leave a float in xmm0 on every return path, written after any write of
-    # the integer result register (callers handing xmm0 straight to another call show no read:
-    # their calls' arguments are not known yet)
-    last = _last_writes(an, fn, arch)
-    if last is None:
-        return None
+    # (callers handing xmm0 straight to another call show no read: their calls' arguments are
+    # not known yet)
     if xmm_w:
         return 32 if all(w == 32 for w in xmm_w) else 64
     if ppc_whole and not last:
@@ -264,12 +269,45 @@ def _x87_return(an, func, arch) -> int | None:
     return 64
 
 
+def _x87_pushers(an) -> set[int]:
+    """The functions that can leave anything on the x87 stack: the ones with an x87 instruction,
+    the ones calling a function the signatures say returns a float there (any float on 32-bit
+    x86, a long double on x86-64), and their callers. Any other leaves it empty at every `ret`,
+    without walking it and asking each callee what it returns."""
+    got = an.__dict__.get("_x87_pushers")
+    if got is not None:
+        return got
+    from .lift.x87 import is_x87
+    x64 = an.bin.bits == 64
+
+    def pushes(t):
+        w = ret_bits_of(an.name(t) or "")
+        return w is not None and (w == 80 or not x64)
+    out = {a for a, f in an.functions.items() if not f.is_import and (
+        any(is_x87(i.mnemonic) for b in f.blocks.values() for i in b.insns) or
+        any(pushes(t) for t in f.calls | f.tail_calls))}
+    callers: dict[int, set[int]] = {}
+    for a, f in an.functions.items():
+        for t in f.calls | f.tail_calls:
+            callers.setdefault(t, set()).add(a)
+    work = list(out)
+    while work:
+        for c in callers.get(work.pop(), ()):
+            if c not in out:
+                out.add(c)
+                work.append(c)
+    an.__dict__["_x87_pushers"] = out
+    return out
+
+
 def _x87_leaves_one(an, func, only: int | None = None) -> bool:
     """Whether the function leaves one value on the x87 stack at every `ret`, or tail-calls one
     that does: its float result (32-bit x86), its long double one (x86-64: `only` = 80, the one
     width the x87 returns there)."""
     from ..disasm import RET
     from .lift.x87 import depths
+    if func.addr not in _x87_pushers(an):
+        return False                    # (nothing in it or below it pushes: an empty stack)
     if not any(i.mnemonic.startswith("f") for b in func.blocks.values() for i in b.insns) and \
             not getattr(func, "tail_calls", ()):
         return False                    # (no x87 instruction: no walk)
@@ -645,6 +683,17 @@ def place_args(arch: ArchInfo, classes: list[str], int_regs: tuple[str, ...],
                 out.append(int_regs[ncrn] if ncrn < len(int_regs) else None)
                 ncrn += 1
         return out
+    if arch.name == "ppc64-elfv2":
+        # ELFv2: every argument takes the next doubleword position (r3-r10); a float / double
+        # goes in the next FPR and still uses up its position
+        nf = 0
+        for k, c in enumerate(classes):
+            if c in "df":
+                out.append(fpr[nf] if nf < len(fpr) else None)
+                nf += 1
+            else:
+                out.append(int_regs[k] if k < len(int_regs) else None)
+        return out
     if arch.name == "arm-aapcs-vfp":
         # AAPCS-VFP: a double takes the first free aligned pair of single slots (d0-d7), a float
         # the first free slot (s0-s15) -- back-filling a hole a double left -- until one goes to
@@ -721,4 +770,6 @@ def stack_arg_base(arch: ArchInfo) -> int:
         return 8                    # past the back chain and the LR save word
     if arch.name.startswith("ppc64"):
         return 96                   # the parameter save area past the 8 register doublewords
+    if arch.name == "mips-o32":
+        return 16                   # past the home slots of a0-a3
     return 32 if arch.name == "x64-win" else 0

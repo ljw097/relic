@@ -414,8 +414,52 @@ class PpcLifter:
         for k, r in enumerate(range(rt, 32)):
             self._store(i, r, self.addr(ra, simm + 4 * k), 32)
 
+    def _vsx_dw(self, w, n: int, xbit: int) -> tuple[Reg, Reg]:
+        """A VSX register's two doublewords: 0 (the FPR, or vs32+'s scalar) and 1."""
+        name = self._vsr(w, n, xbit)
+        return Reg(name, 64), Reg(f"{name}dw1", 64)
+
+    def _vsx_dq(self, i, w, rt, ra):
+        """lxv / stxv (DQ-form, opcode 61): a whole VSX register to / from 16 bytes (gcc copies a
+        16-byte struct this way). Its doubleword 0 is the bytes at +8 on a little-endian target."""
+        ea = self.addr(ra, _sx(w & 0xFFF0, 16))
+        self._vsx_whole(i, (w >> 3) & 1, rt, ea, w & 7 == 1)    # (TX: bit 3 here, bit 0 in _vsr's terms)
+
+    def _vsx_whole(self, i, w, rt, ea, load: bool):
+        d0, d1 = self._vsx_dw(w, rt, 0)
+        at0 = BinOp("+", ea, Const(8, ea.bits), ea.bits) if not self.big else ea
+        at1 = ea if not self.big else BinOp("+", ea, Const(8, ea.bits), ea.bits)
+        if load:
+            a = self.tmp(Load(at0, 64))
+            b = self.tmp(Load(at1, 64))
+            self.assign(d0, a)
+            self.assign(d1, b)
+        else:
+            self.emit(Store(i.addr, at0, d0))
+            self.emit(Store(i.addr, at1, d1))
+
+    def _x_lxvx(self, i, w, rt, ra, rb, rc):
+        """lxvx vsT, rA, rB: a whole VSX register from 16 bytes (see _vsx_dq)."""
+        self._vsx_whole(i, w, rt, self.addr_x(ra, rb), True)
+
+    def _x_stxvx(self, i, w, rt, ra, rb, rc):
+        self._vsx_whole(i, w, rt, self.addr_x(ra, rb), False)
+
+    def _x_mfvsrld(self, i, w, rs, ra, rb, rc):
+        """mfvsrld rA, vsS: doubleword 1."""
+        self.set_gpr(ra, self._vsx_dw(w, rs, 0)[1])
+
+    def _x_mtvsrdd(self, i, w, rt, ra, rb, rc):
+        """mtvsrdd vsT, rA, rB: doubleword 0 from rA (0 for r0), 1 from rB."""
+        d0, d1 = self._vsx_dw(w, rt, 0)
+        self.assign(d0, Const(0, 64) if ra == 0 else cast("zext", self.gpr(ra), 64))
+        self.assign(d1, cast("zext", self.gpr(rb), 64))
+
     def _vsx_ds(self, i, w, rt, ra, rb, simm, uimm):
-        """lxsd / lxssp (opcode 57) and stxsd / stxssp (61): a scalar in a vector register (vs32+)."""
+        """lxsd / lxssp (opcode 57) and stxsd / stxssp (61): a scalar in a vector register (vs32+);
+        lxv / stxv (61, DQ-form): a whole register."""
+        if w >> 26 == 61 and w & 7 in (1, 5):
+            return self._vsx_dq(i, w, rt, ra)
         xo = w & 3
         if xo not in (2, 3):
             raise LiftError("DS-form 57/61")
@@ -1405,6 +1449,7 @@ _X31 = {28: "_x_and", 60: "_x_andc", 444: "_x_or", 412: "_x_orc", 316: "_x_xor",
         **{xo: "_x_fmem" for xo in (535, 567, 599, 631, 663, 695, 727, 759, 855, 887, 983)},
         **{xo: "_x_vsxmem" for xo in (588, 524, 76, 12, 716, 652, 140)},
         51: "_x_mfvsrd", 179: "_x_mtvsrd", 211: "_x_mtvsrwa", 243: "_x_mtvsrwz", 115: "_x_mfvsrwz",
+        307: "_x_mfvsrld", 435: "_x_mtvsrdd", 268: "_x_lxvx", 396: "_x_stxvx",
         890: "_x_extswsli", 891: "_x_extswsli", 19: "_x_mfcr", 598: "_x_sync", 4: "_x_tw", 150: "_x_stcx",
         214: "_x_stcx", 779: "_x_modsw",
         267: "_x_moduw",

@@ -42,7 +42,9 @@ class Param:
     ctype: str              # C type as the prototype spells it
     pieces: list[Piece] = field(default_factory=list)   # a struct by value: where its parts are
     loc: str | int | None = None                        # a scalar: its register / stack offset
-    ref: str | None = None  # a struct passed by reference (AArch64, over 16 bytes): the register
+    ref: str | int | None = None    # a struct passed by reference (AArch64 over 16 bytes, Win64 not
+                                    # 1/2/4/8): the register, or stack offset, of its address
+    lane: int = 0           # a scalar in the high bits of its register (ARM VFP `s3`: d1's bits 32-63)
 
     @property
     def is_struct(self) -> bool:
@@ -101,10 +103,9 @@ def struct_of(an: "Analysis", ctype: str) -> _Struct | None:
 
 
 def packed(st: _Struct) -> bool:
-    """Passed in registers with fields sharing one (`struct { int a, b; }` in rdi, two floats in
-    xmm0): their parts are bits of a register, which -O0 spills and reads back in halves and -O2
-    takes apart with shifts -- not shown as a struct yet (the frame would need overlapping slots
-    and the lifter `shrd`)."""
+    """Passed in registers with floats sharing one (`struct { float x, y; }` in xmm0): their
+    parts are the register's 32-bit lanes, which the C writer follows through shuffles, shifts
+    and packed arithmetic (emit.lane_of)."""
     return st.size <= 16 and any(sum(1 for o, _, ct, _ in st.fields if e <= o < e + 8 and ct in _FLOATS) > 1
                                  for e in range(0, st.size, 8))
 
@@ -120,9 +121,7 @@ def classify(st: _Struct) -> list[tuple[str, int]] | None:
             out.append(("SSE", e))          # (padding only: no register of its own -- treated as SSE)
             continue
         sse = all(ct in _FLOATS for _, _, ct, _ in inside)
-        if sse and len(inside) > 1:
-            return None         # (two floats in one SSE register: not shown as a struct -- see plan)
-        out.append(("SSE" if sse else "INTEGER", e))
+        out.append(("SSE" if sse else "INTEGER", e))    # (two floats in one: its lanes, see emit)
     return out
 
 
@@ -141,7 +140,8 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2",
+         "mips-n64", "mips-o32")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -156,21 +156,15 @@ def hfa(st: _Struct) -> str | None:
     """AArch64: a homogeneous floating-point aggregate (one to four floats, or doubles, and
     nothing else) -- each member in a SIMD register of its own. Its member type, or None."""
     types = {ct for _, _, ct, _ in st.fields}
-    if 1 <= len(st.fields) <= 4 and types == {"double"}:
-        return "double"
-    # (an HFA of floats is passed one per register too, but gcc builds and takes it apart as
-    # bits of core registers: not shown as a struct yet)
+    if 1 <= len(st.fields) <= 4 and len(types) == 1 and types <= {"double", "float"}:
+        return types.pop()
     return None
 
 
 def _a64_regs_ok(st: _Struct) -> bool:
     """AArch64, up to 16 bytes and not an HFA: in core registers, eight bytes each -- shown as a
     struct when each holds one integer field (a double there would need its bits reinterpreted)."""
-    for e in range(0, st.size, 8):
-        inside = [f for f in st.fields if e <= f[0] < e + 8]
-        if any(ct in _FLOATS or ct == "long double" for _, _, ct, _ in inside):
-            return False                # (integer fields sharing one: its bits, as on x86-64)
-    return True
+    return not any(ct == "long double" for _, _, ct, _ in st.fields)    # (floats there: the bits)
 
 
 def _a64_pieces(st: _Struct, xs: list, vs: list) -> list[Piece] | None:
@@ -186,7 +180,7 @@ def _a64_pieces(st: _Struct, xs: list, vs: list) -> list[Piece] | None:
     for e in range(0, st.size, 8):
         inside = [f for f in st.fields if e <= f[0] < e + 8]
         reg = xs.pop(0)
-        if len(inside) == 1 and inside[0][0] == e:
+        if len(inside) == 1 and inside[0][0] == e and inside[0][2] not in _FLOATS:
             o, b, ct, name = inside[0]
             out.append(Piece(reg, e, name, b * 8, False, ct))
         elif inside:                    # (several fields: the register's bits, read as fields by the C writer)
@@ -207,25 +201,442 @@ def _plan_aapcs(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
             if pieces is None:
                 return None
             out.ret_pieces = pieces
+    stack = 0
     for t, st in zip(params, structs):
         if st is None:
             ct = an.resolve_type(t).strip()
             if ct == "long double":
                 return None
             pool = vs if ct in _FLOATS else xs
-            if not pool:
-                return None             # (on the stack: not handled for AArch64 yet)
-            out.params.append(Param(t, loc=pool.pop(0)))
+            if pool:
+                out.params.append(Param(t, loc=pool.pop(0)))
+            elif ct in _FLOATS:
+                return None             # (a float on the stack: not handled)
+            else:
+                out.params.append(Param(t, loc=stack))
+                stack += 8
             continue
         if st.size > 16 and hfa(st) is None:
-            if not xs:
-                return None
-            out.params.append(Param(t, ref=xs.pop(0)))
+            if xs:
+                out.params.append(Param(t, ref=xs.pop(0)))
+            else:
+                out.params.append(Param(t, ref=stack))
+                stack += 8
             continue
         pieces = _a64_pieces(st, xs, vs)
         if pieces is None:
+            if hfa(st) is not None:
+                vs.clear()              # (an HFA that does not fit: on the stack, no more SIMD registers)
+            elif (st.size + 7) // 8 > len(xs) and _a64_regs_ok(st):
+                xs.clear()              # (a struct that does not fit: all on the stack, no more core registers)
+            else:
+                return None
+            stack += -stack % max(8, st.align)
+            pieces = _stack_pieces(st, stack)
+            stack += st.size + (-st.size % 8)
+        out.params.append(Param(t, pieces))
+    return out
+
+
+def _rv_fp_pieces(st: _Struct, xs: list, fs: list) -> list[Piece] | None:
+    """RISC-V hardware floating-point convention: a struct of one or two floats / doubles (each in
+    an FP register of its own), or of one float and one integer (one of each). None: not such a
+    struct, or no room -- then the integer convention applies."""
+    if len(st.fields) not in (1, 2) or any(ct == "long double" or b > 8 for _, b, ct, _ in st.fields):
+        return None
+    fl = [ct in _FLOATS for _, _, ct, _ in st.fields]
+    if not any(fl):
+        return None
+    need_f, need_x = sum(fl), len(fl) - sum(fl)
+    if need_f > len(fs) or need_x > len(xs):
+        return None
+    return [Piece(fs.pop(0) if f else xs.pop(0), o, name, b * 8, f, ct)
+            for (o, b, ct, name), f in zip(st.fields, fl)]
+
+
+def _rv_int_pieces(st: _Struct, xs: list) -> list[Piece] | None:
+    """RISC-V integer convention, up to 16 bytes: eight bytes per register (`a0`..`a7`), fields
+    sharing one, and floats there, read as its bits. None: no room."""
+    if (st.size + 7) // 8 > len(xs):
+        return None                         # (split between a7 and the stack: not handled)
+    if any(ct == "long double" for _, _, ct, _ in st.fields):
+        return None
+    out = []                                # (a float there: the register's bits, read as its field)
+    for e in range(0, st.size, 8):
+        inside = [f for f in st.fields if e <= f[0] < e + 8]
+        reg = xs.pop(0)
+        if len(inside) == 1 and inside[0][0] == e and inside[0][2] not in _FLOATS:
+            o, b, ct, name = inside[0]
+            out.append(Piece(reg, e, name, b * 8, False, ct))
+        elif inside:
+            out.append(Piece(reg, e, None, min(64, (st.size - e) * 8), False, ""))
+    return out
+
+
+def _plan_riscv(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """RISC-V LP64D: a struct of one or two floating-point fields (or one of each kind) in FP
+    registers (`fa0`..), other structs up to 16 bytes in integer registers, bigger ones by
+    reference; a big result through a pointer the caller passes first, in a0. Past the
+    registers, eight bytes per stack word (a struct split between a7 and the stack)."""
+    xs, fs = [f"a{n}" for n in range(8)], [f"fa{n}" for n in range(8)]
+    out = Plan([], ret, ret_ptr="a0")
+    stack = 0
+    if rst is not None:
+        if rst.size > 16:
+            out.ret_memory = True
+            xs.pop(0)
+        else:
+            pieces = _rv_fp_pieces(rst, ["a0", "a1"], ["fa0", "fa1"]) or _rv_int_pieces(rst, ["a0", "a1"])
+            if pieces is None:
+                return None
+            out.ret_pieces = pieces
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct == "long double":
+                return None
+            pool = fs if ct in _FLOATS and fs else xs
+            if pool:
+                out.params.append(Param(t, loc=pool.pop(0)))
+            elif ct in _FLOATS:
+                return None             # (a float on the stack: not handled)
+            else:
+                out.params.append(Param(t, loc=stack))
+                stack += 8
+            continue
+        if st.size > 16:
+            if xs:
+                out.params.append(Param(t, ref=xs.pop(0)))
+                continue
+            return None                 # (its pointer on the stack: not handled)
+        pieces = _rv_fp_pieces(st, xs, fs)
+        if pieces is None:
+            if any(ct == "long double" for _, _, ct, _ in st.fields):
+                return None
+            words = (st.size + 7) // 8
+            if words <= len(xs):
+                pieces = _rv_int_pieces(st, xs)
+            else:
+                # what does not fit in the registers left goes on the stack, eight bytes a word
+                regs = [xs.pop(0) for _ in range(len(xs))]
+                first = len(regs) * 8
+                pieces = _rv_int_pieces(_Struct(st.name, first, st.align, [f for f in st.fields if f[0] < first]),
+                                        regs) if regs else []
+                if pieces is None or any(o < first < o + b for o, b, _, _ in st.fields):
+                    return None
+                pieces += [Piece(stack + o - first, o, name, b * 8, False, ct)
+                           for o, b, ct, name in st.fields if o >= first]
+                stack += words * 8 - first
+            if pieces is None:
+                return None
+        out.params.append(Param(t, pieces))
+    return out
+
+
+def _win64_in_reg(st: _Struct) -> bool:
+    """Win64: a struct of 1, 2, 4 or 8 bytes travels in one integer register (as its bits, even
+    floats); any other size by reference."""
+    return st.size in (1, 2, 4, 8)
+
+
+def _win64_piece(st: _Struct, loc) -> Piece | None:
+    """The register (or stack word) holding a struct of 1, 2, 4 or 8 bytes. None: a float there
+    (its bits in an integer register: not shown as a struct)."""
+    if any(ct == "long double" for _, _, ct, _ in st.fields):
+        return None
+    if len(st.fields) == 1 and st.fields[0][0] == 0 and st.fields[0][2] not in _FLOATS:
+        o, b, ct, name = st.fields[0]
+        return Piece(loc, 0, name, b * 8, False, ct)
+    return Piece(loc, 0, None, st.size * 8, False, "")
+
+
+def _plan_win64(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """Microsoft x64: each argument takes the next of four slots (rcx, rdx, r8, r9, or xmm0-3 for
+    a float), then a stack word; a struct of 1, 2, 4 or 8 bytes as an integer, any other by
+    reference (a pointer to a copy the caller makes). A struct result of 1, 2, 4 or 8 bytes
+    comes back in rax, any other through a pointer the caller passes first, in rcx."""
+    ints, fps = ["rcx", "rdx", "r8", "r9"], ["xmm0", "xmm1", "xmm2", "xmm3"]
+    out = Plan([], ret, ret_ptr="rcx")
+    slot = 0
+    if rst is not None:
+        if _win64_in_reg(rst):
+            piece = _win64_piece(rst, "rax")
+            if piece is None:
+                return None
+            out.ret_pieces = [piece]
+        else:
+            out.ret_memory = True
+            slot = 1
+    for t, st in zip(params, structs):
+        reg = slot < 4
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct == "long double":
+                return None
+            if reg:
+                out.params.append(Param(t, loc=(fps if ct in _FLOATS else ints)[slot]))
+            elif ct in _FLOATS:
+                return None             # (a float on the stack: not handled)
+            else:
+                out.params.append(Param(t, loc=(slot - 4) * 8))
+        elif _win64_in_reg(st):
+            piece = _win64_piece(st, ints[slot] if reg else (slot - 4) * 8)
+            if piece is None:
+                return None
+            out.params.append(Param(t, [piece]))
+        else:
+            out.params.append(Param(t, ref=ints[slot] if reg else (slot - 4) * 8))
+        slot += 1
+    return out
+
+
+def _arm_words(st: _Struct, locs: list) -> list[Piece] | None:
+    """32-bit ARM: a struct's 4-byte words, each in the next of `locs` (a core register or a
+    stack offset): a word holding one 32-bit field is that field, else its bits. None: an
+    8-byte field (it would span two words)."""
+    if any(b > 8 or b == 8 and o % 8 for o, b, _, _ in st.fields):
+        return None
+    out = []
+    for k, loc in enumerate(locs):
+        e = 4 * k
+        inside = [f for f in st.fields if e <= f[0] < e + 4 or f[0] < e < f[0] + f[1]]    # (an 8-byte one: both)
+        if len(inside) == 1 and inside[0][0] == e and inside[0][1] == 4 and inside[0][2] not in _FLOATS:
+            o, b, ct, name = inside[0]
+            out.append(Piece(loc, e, name, 32, False, ct))
+        elif inside:
+            out.append(Piece(loc, e, None, min(32, (st.size - e) * 8), False, ""))
+    return out
+
+
+def _vfp_alloc(free: list, count: int, align: int) -> int | None:
+    """AAPCS-VFP: the first run of `count` free s registers starting at a multiple of `align`
+    (back-filling the gaps a double left), taken; its first s register, or None (and then no
+    more VFP arguments: the caller marks all used)."""
+    for k in range(0, len(free) - count + 1, align):
+        if all(free[k:k + count]):
+            for j in range(k, k + count):
+                free[j] = False
+            return k
+    return None
+
+
+def _vfp_pieces(st: _Struct, first: int) -> list[Piece] | None:
+    """An HFA starting at s register `first`: a double each in its d register; floats two to a
+    d register (its 32-bit lanes), one alone in the low half. None: one that starts in a high half."""
+    t = hfa(st)
+    if t == "double":
+        return [Piece(f"d{first // 2 + k}", o, name, 64, True, ct) for k, (o, b, ct, name) in enumerate(st.fields)]
+    if first % 2:
+        return None
+    out = []
+    for k in range(0, len(st.fields), 2):
+        pair = st.fields[k:k + 2]
+        reg = f"d{(first + k) // 2}"
+        if len(pair) == 2:
+            out.append(Piece(reg, pair[0][0], None, 64, True, ""))
+        else:
+            o, b, ct, name = pair[0]
+            out.append(Piece(reg, o, name, 32, True, ct))
+    return out
+
+
+def _plan_arm(an: "Analysis", params: list, ret: str, structs: list, rst, vfp: bool) -> Plan | None:
+    """AAPCS (32-bit ARM): arguments in 4-byte words, r0-r3 then the stack; a struct takes as
+    many words as it needs and may start in registers and end on the stack. With hard float
+    (VFP) a float / double, or an HFA, goes in the s / d registers (back-filling). A struct
+    result of up to 4 bytes comes back in r0 (an HFA in s0-s3 / d0-d3), any other through a
+    pointer the caller passes first, in r0."""
+    rs = ["r0", "r1", "r2", "r3"]
+    free = [True] * 16                  # s0-s15 (d0-d7)
+    out = Plan([], ret, ret_ptr="r0")
+    stack = 0
+    if rst is not None:
+        if vfp and hfa(rst) is not None:
+            pieces = _vfp_pieces(rst, 0)
+            if pieces is None:
+                return None
+            out.ret_pieces = pieces
+        elif rst.size <= 4:
+            pieces = _arm_words(rst, ["r0"])
+            if pieces is None:
+                return None
+            out.ret_pieces = pieces
+        else:
+            out.ret_memory = True
+            rs.pop(0)
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if vfp and ct in _FLOATS:
+                k = _vfp_alloc(free, 2 if ct == "double" else 1, 2 if ct == "double" else 1)
+                if k is None:
+                    return None         # (on the stack: the usual parameters)
+                out.params.append(Param(t, loc=f"d{k // 2}", lane=32 * (k % 2)))
+                continue
+            if ct in _FLOATS or ct in ("long long", "unsigned long long", "int64_t", "uint64_t", "long double"):
+                return None             # (8-byte integers and soft floats in register pairs: the usual parameters)
+            if rs:
+                out.params.append(Param(t, loc=rs.pop(0)))
+            else:
+                out.params.append(Param(t, loc=stack))
+                stack += 4
+            continue
+        if vfp and hfa(st) is not None:
+            k = _vfp_alloc(free, len(st.fields) * (2 if hfa(st) == "double" else 1), 2 if hfa(st) == "double" else 1)
+            if k is None:
+                return None             # (an HFA on the stack: not handled)
+            pieces = _vfp_pieces(st, k)
+            if pieces is None:
+                return None
+            out.params.append(Param(t, pieces))
+            continue
+        if st.align > 8:
+            return None
+        if st.align == 8:               # (8-byte aligned: from an even register, an 8-aligned stack word)
+            if len(rs) % 2:
+                rs.pop(0)
+            if not rs:
+                stack += stack % 8
+        words = (st.size + 3) // 4
+        locs = []
+        for _ in range(words):
+            if rs:
+                locs.append(rs.pop(0))
+            else:
+                locs.append(stack)
+                stack += 4
+        pieces = _arm_words(st, locs)
+        if pieces is None:
             return None
         out.params.append(Param(t, pieces))
+    return out
+
+
+def _dword_pieces(st: _Struct, locs: list) -> list[Piece]:
+    """A struct's doublewords, each in the next of `locs` (a register or a stack offset): one
+    holding a single integer field is that field, else its bits (floats there too)."""
+    out = []
+    for k, loc in enumerate(locs):
+        e = 8 * k
+        inside = [f for f in st.fields if e <= f[0] < e + 8]
+        if len(inside) == 1 and inside[0][0] == e and inside[0][2] not in _FLOATS:
+            o, b, ct, name = inside[0]
+            out.append(Piece(loc, e, name, b * 8, False, ct))
+        else:
+            out.append(Piece(loc, e, None, min(64, (st.size - e) * 8), False, ""))
+    return out
+
+
+def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """PowerPC64 ELFv2 (little-endian): every argument takes doubleword positions in the
+    parameter save area, the first eight in r3-r10 and the rest on the stack; a struct takes as
+    many as it needs (it may straddle). A double, and each member of an HFA of doubles, goes in
+    the next FPR (f1-f13) and still uses up its positions. A struct result of up to 16 bytes
+    comes back in r3 / r4 (an HFA of doubles in f1-f8), a bigger one through r3."""
+    fps = [f"f{n}" for n in range(1, 14)]
+    pos = 0
+    out = Plan([], ret, ret_ptr="r3")
+
+    def loc(k):
+        return f"r{3 + k}" if k < 8 else (k - 8) * 8
+    if rst is not None:
+        if hfa(rst) == "double" and len(rst.fields) <= 8:
+            out.ret_pieces = [Piece(f"f{1 + k}", o, name, 64, True, ct)
+                              for k, (o, b, ct, name) in enumerate(rst.fields)]
+        elif hfa(rst) is not None:
+            return None             # (an HFA of floats: gcc converts each with VSX, not lifted yet)
+        elif rst.size <= 16:
+            out.ret_pieces = _dword_pieces(rst, ["r3", "r4"][:(rst.size + 7) // 8])
+        else:
+            out.ret_memory = True
+            pos = 1
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct == "long double":
+                return None
+            if ct in _FLOATS:
+                if not fps:
+                    return None
+                out.params.append(Param(t, loc=fps.pop(0)))
+            else:
+                out.params.append(Param(t, loc=loc(pos)))
+            pos += 1
+            continue
+        words = (st.size + 7) // 8
+        if hfa(st) == "double" and len(st.fields) <= len(fps):
+            out.params.append(Param(t, [Piece(fps.pop(0), o, name, 64, True, ct) for o, b, ct, name in st.fields]))
+        elif hfa(st) is not None or st.align > 8:
+            return None
+        else:
+            out.params.append(Param(t, _dword_pieces(st, [loc(pos + k) for k in range(words)])))
+        pos += words
+    return out
+
+
+def _plan_o32(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """MIPS o32, structs of 4-byte integer fields: arguments in 4-byte words, a0-a3 then the
+    stack past the callee's 16-byte home area; every struct result through a pointer in a0.
+    Floats (not modelled on MIPS) and fields of other sizes (a register's bytes are the other way
+    round on a big-endian target) keep the usual parameters."""
+    for st in [*structs, rst]:
+        if st is not None and any(b != 4 or ct in _FLOATS for _, b, ct, _ in st.fields):
+            return None
+    if any(an.resolve_type(t).strip() in (*_FLOATS, "long double", "long long", "unsigned long long",
+                                          "int64_t", "uint64_t") for t in [*params, ret]):
+        return None
+    words = ["a0", "a1", "a2", "a3"]
+    stack = 0
+    out = Plan([], ret, ret_ptr="a0")
+    if rst is not None:
+        out.ret_memory = True
+        words.pop(0)
+
+    def nxt():
+        nonlocal stack
+        if words:
+            return words.pop(0)
+        stack += 4
+        return stack - 4
+    for t, st in zip(params, structs):
+        if st is None:
+            out.params.append(Param(t, loc=nxt()))
+            continue
+        out.params.append(Param(t, [Piece(nxt(), o, name, 32, False, ct) for o, b, ct, name in st.fields]))
+    return out
+
+
+def _plan_n64(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """MIPS n64 (little-endian), integer structs: every argument takes the next doubleword
+    position, a0-a7 then the stack; a struct result of up to 16 bytes comes back in v0 / v1, a
+    bigger one through a pointer in a0. Floating point is not modelled on MIPS: a prototype with
+    a float or a struct holding one keeps the usual parameters."""
+    if any(ct in _FLOATS or ct == "long double" for st in [*structs, rst] if st is not None
+           for _, _, ct, _ in st.fields):
+        return None
+    if any(an.resolve_type(t).strip() in (*_FLOATS, "long double") for t in [*params, ret]):
+        return None
+    pos = 0
+    out = Plan([], ret, ret_ptr="a0")
+
+    def loc(k):
+        return f"a{k}" if k < 8 else (k - 8) * 8
+    if rst is not None:
+        if rst.size <= 16:
+            out.ret_pieces = _dword_pieces(rst, ["v0", "v1"][:(rst.size + 7) // 8])
+        else:
+            out.ret_memory = True
+            pos = 1
+    for t, st in zip(params, structs):
+        if st is None:
+            out.params.append(Param(t, loc=loc(pos)))
+            pos += 1
+            continue
+        if st.align > 8:
+            return None
+        words = (st.size + 7) // 8
+        out.params.append(Param(t, _dword_pieces(st, [loc(pos + k) for k in range(words)])))
+        pos += words
     return out
 
 
@@ -244,8 +655,22 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return None
     if arch.name == "arm64-aapcs":
         return _plan_aapcs(an, params, ret, structs, rst)
-    if any(st is not None and packed(st) for st in structs + [rst]):
-        return None             # (see `packed`: the usual parameters then)
+    if arch.name == "riscv64-lp64d":
+        return _plan_riscv(an, params, ret, structs, rst)
+    if arch.name == "x64-win":
+        return _plan_win64(an, params, ret, structs, rst)
+    if arch.name.startswith("arm-aapcs"):
+        return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
+    if arch.name == "mips-o32":
+        return _plan_o32(an, params, ret, structs, rst)
+    if arch.name == "mips-n64":
+        if an.bin.endian != "little":
+            return None
+        return _plan_n64(an, params, ret, structs, rst)
+    if arch.name == "ppc64-elfv2":
+        if an.bin.endian != "little":
+            return None                 # (big-endian ELFv2: the bytes of a register are the other way round)
+        return _plan_elfv2(an, params, ret, structs, rst)
     ints, sses = list(_INT_REGS), list(_SSE_REGS)
     out = Plan([], ret)
     if rst is not None:
@@ -302,15 +727,47 @@ def _a64(an: "Analysis") -> bool:
     return an.bin.arch == "arm64"
 
 
+def _ppc64(an: "Analysis") -> bool:
+    return an.bin.arch in ("ppc64", "mips64")
+
+
+def _arm(an: "Analysis") -> bool:
+    return an.bin.arch == "arm"
+
+
+def _win(an: "Analysis") -> bool:
+    return an.bin.arch == "x64" and an.bin.format in ("PE", "COFF")
+
+
+def _rv(an: "Analysis") -> bool:
+    return an.bin.arch == "riscv64"
+
+
+def _rv_fp(st: _Struct) -> bool:
+    """RISC-V: passed by the floating-point convention (a field per register; see _rv_fp_pieces)."""
+    return _rv_fp_pieces(st, ["a0", "a1"], ["fa0", "fa1"]) is not None
+
+
 def part_fields(an: "Analysis", name: str, n: int) -> list[list[tuple[int, int, str]]] | None:
     """The fields in each of the `n` parts of a `struct name` value, (shift in bits, bits, C type):
     its eightbytes when passed in registers, its fields when on the stack. None: not known."""
     st = struct_of(an, f"struct {name}")
     if st is None:
         return None
-    if _a64(an) and hfa(st) is not None and len(st.fields) == n:
+    if (_a64(an) and hfa(st) is not None or _rv(an) and _rv_fp(st) or _arm(an) and hfa(st) == "double") and \
+            len(st.fields) == n:
         return [[(0, b * 8, ct)] for _, b, ct, _ in st.fields]
-    if _a64(an):
+    if _arm(an) and hfa(st) == "float" and (len(st.fields) + 1) // 2 == n:
+        return [[((o - st.fields[k][0]) * 8, b * 8, ct) for o, b, ct, _ in st.fields[k:k + 2]]
+                for k in range(0, len(st.fields), 2)]
+    if _arm(an):
+        # (the words that hold something, as _arm_words gives them pieces: padding has none)
+        words = [e for e in range(0, st.size, 4) if any(o <= e < o + b or e <= o < e + 4 for o, b, _, _ in st.fields)]
+        if len(words) == n:
+            return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 4] for e in words]
+    if _ppc64(an) and hfa(st) == "double" and len(st.fields) == n:
+        return [[(0, 64, ct)] for _, b, ct, _ in st.fields]
+    if _a64(an) or _rv(an) or _win(an) or _ppc64(an):
         eights = list(range(0, st.size, 8))
         if len(eights) == n:
             return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 8] for e in eights]
@@ -327,6 +784,17 @@ def part_floats(an: "Analysis", name: str, n: int) -> list[bool]:
     passed in registers, its fields when passed on the stack."""
     st = struct_of(an, f"struct {name}")
     if st is None:
+        return [False] * n
+    if _win(an):
+        return [False] * n
+    if _ppc64(an):
+        return [hfa(st) == "double" and len(st.fields) == n] * n
+    if _arm(an):
+        return [hfa(st) == "double" and len(st.fields) == n or
+                hfa(st) == "float" and (len(st.fields) + 1) // 2 == n] * n
+    if _rv(an):
+        if _rv_fp(st) and len(st.fields) == n:
+            return [ct in _FLOATS for _, _, ct, _ in st.fields]
         return [False] * n
     if _a64(an):
         return [hfa(st) is not None] * n       # (an HFA's members in SIMD registers, else core ones)
@@ -351,7 +819,8 @@ def set_struct_returns(an: "Analysis", func, fn) -> bool:
     from .ir import Cast, Intrinsic, Reg, Return
     parts = []
     for x in p.ret_pieces:
-        full = 128 if x.loc.startswith(("xmm", "v")) else 64
+        # (xmm and AArch64's v registers: 128 bits; RISC-V fa0, ARM d0, MIPS v0: 64)
+        full = 128 if x.loc.startswith("xmm") or x.loc.startswith("v") and _a64(an) else 64
         r = Reg(x.loc, full)
         parts.append(Cast("low", r, x.bits) if x.bits < full else r)
     name = STRUCT + an.resolve_type(p.ret).strip()[7:].strip()

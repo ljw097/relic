@@ -154,6 +154,14 @@ def float_ctype(bits: int) -> str:
     return {32: "float", 80: "long double"}.get(bits, "double")
 
 
+def _c_ident(name: str) -> str:
+    """A symbol as a C identifier: gcc's clones (`f.constprop.0`, `f.isra.0`, `f.part.1`) and
+    function-local statics (`buf.0`) with `_` for the dots."""
+    if not re.fullmatch(r"[A-Za-z_][\w.$?\-]*", name):
+        return name             # (C++ `ns::f`, an Objective-C method `-[Cls sel:]`: as they are)
+    return re.sub(r"[.$?\-]", "_", name)
+
+
 def _mem_type(bits: int) -> str:
     """The type memory of this width is read as when nothing says more: an integer, but ten bytes
     can only be an x87 long double."""
@@ -190,6 +198,19 @@ class CWriter:
         fparams = dict(fp_params(an, prep.arch, prep.fn.addr))
         self.ftypes = float_types(prep.fn, fparams, prep.ret_float, lambda st: callee_ret(an, st),
                                   lambda w: fp_result_reg(prep.arch, w))
+        self._bit_built_not_floats(fparams)
+        from .fpabi import is_fp_arch
+        if is_fp_arch(prep.arch):
+            # a float a call returns is that wide, whatever else its register is used for later
+            # (ARM: a float result in s0 is the low half of d0)
+            for st in prep.fn.stmts():
+                if isinstance(st, CallStmt):
+                    w = callee_ret(an, st)
+                    if w in (32, 64):
+                        reg = fp_result_reg(prep.arch, w)
+                        v = next((v for r, v in st.defs if r == reg), None)
+                        if isinstance(v, Var) and self.ftypes.get(v.name, w) != w:
+                            self.ftypes[v.name] = w
         for name, w in list(self.ftypes.items()):
             cur = self.types.get(name)
             if cur is not None and cur.ptr and name not in fparams:
@@ -218,6 +239,8 @@ class CWriter:
         wanted = an.var_types.get(prep.fn.addr, {})
         user_types: dict[str, str] = {}
         for name in set(self.types) | set(self.p.params):
+            if name in self.agg_fields:
+                continue        # (a struct's register: RISC-V `a1` is not the parameter named a1)
             gen = self.names.get(name, name)
             if gen in wanted:
                 user_types[name] = wanted[gen]
@@ -684,6 +707,10 @@ class CWriter:
         if plan.ret_memory:
             self.names[where[plan.ret_ptr]] = "result"
         for k, prm in enumerate(plan.params):
+            if not prm.is_struct and prm.lane:
+                # a float in the high half of its register (ARM VFP s3 in d1): those bits are it
+                self.lane_params[(where[prm.loc], prm.lane)] = f"a{k + 1}"
+                continue
             if not prm.is_struct:
                 self.names[where[prm.loc]] = f"a{k + 1}"
                 continue
@@ -738,9 +765,42 @@ class CWriter:
                 if isinstance(d, Var):
                     self.agg_fields[d.name] = (base, x)
 
+    def _agg_aliases(self):
+        """A register variable that is only a copy of a struct's register (or of its low bits,
+        or widened: `_v24 = zext128(_v9)`, `_v9 = r1's xmm0`) is that register: its reads are the
+        struct's fields, and the copy says nothing."""
+        self.agg_alias_stmts: set[int] = set()
+        if not self.agg_fields:
+            return
+        defs: dict[str, list] = {}
+        for st in self.p.fn.stmts():
+            for d in ir.stmt_defs(st):
+                if isinstance(d, (Var, StackVar)):
+                    defs.setdefault(d.name, []).append(st)
+        changed = True
+        while changed:
+            changed = False
+            for st in self.p.fn.stmts():
+                if not (isinstance(st, Assign) and isinstance(st.dst, Var) and st.dst.name not in self.agg_fields):
+                    continue
+                src, low = st.src, None
+                while isinstance(src, Cast) and src.kind in ("zext", "low"):
+                    low = src.bits if low is None else min(low, src.bits)
+                    src = src.a
+                if not isinstance(src, Var) or src.name not in self.agg_fields or len(defs.get(st.dst.name, ())) != 1 \
+                        or len(defs.get(src.name, ())) > 1:
+                    continue
+                root, piece = self.agg_fields[src.name]
+                if piece.field is not None or (low is not None and low < piece.bits):
+                    continue
+                self.agg_fields[st.dst.name] = (root, piece)
+                self.agg_alias_stmts.add(id(st))
+                changed = True
+
     def _name_vars(self):
         main = self._is_main() and len(self.p.params) <= 3
         self.agg_fields: dict = {}
+        self.lane_params: dict[tuple[str, int], str] = {}
         self.ref_subst: dict[str, str] = {}
         agg = self._name_agg_params()
         params = [] if agg else list(self.p.params)
@@ -759,6 +819,7 @@ class CWriter:
             self.types[self.p.params[0]] = CType(cls, 1) if kind == "-" else CType("Class")
             self.types[self.p.params[1]] = CType("SEL")
         self._name_agg_results()
+        self._agg_aliases()
         n = 0
         for s in self.p.fn.stmts():
             if id(s) in self.p.hidden:
@@ -810,6 +871,8 @@ class CWriter:
                         types = [self.an.resolve_type(self.agg_calls[id(st)][0].ret).strip() + " *"]
                     for k, a in enumerate(c.args):
                         t = types[k] if k < len(types) else ""
+                        if isinstance(a, Intrinsic) and a.name.startswith("structret:"):
+                            a = a.args[0]
                         if isinstance(a, StackAddr) and t.startswith("struct ") and t.count("*") == 1:
                             name = t[7:].replace("*", "").strip()
                             entry = self.an.struct_names.get(name)
@@ -817,6 +880,7 @@ class CWriter:
                             if m:
                                 self.stack_structs[a.offset] = (name, int(m.group(1)))
         self.base_fields: dict[str, tuple[str, int]] = {}      # a struct's own slot read as its first field
+        self.float_fields: dict[str, tuple[str, int]] = {}     # slot shown as a float field -> (type, bits)
         self.stack_puns: dict[str, tuple[str, int, int]] = {}  # inner slot -> (struct slot, offset, bits)
         self.struct_slots: set[str] = set()                     # the stack structs' own slots
         for base, (name, size) in self.stack_structs.items():
@@ -826,13 +890,17 @@ class CWriter:
                 continue
             # the fields at each offset, an array's elements each (`w[1]`)
             at: dict[int, tuple[str, int]] = {}
+            ctypes_at: dict[int, str] = {}
             for key, spec in entry.get("layout", {}).items():
                 off, bits = int(key, 16), spec[0]
                 count = spec[2] if len(spec) > 2 and isinstance(spec[2], int) else 1
                 label = entry.get("fields", {}).get(f"f_{off:x}", f"f_{off:x}")
                 for k in range(max(count, 1)):
                     at[off + k * bits // 8] = (label if count == 1 else f"{label}[{k}]", bits)
+                    ctypes_at[off + k * bits // 8] = spec[1] or ""
             self.struct_slots.add(base_slot.name())
+            if ctypes_at.get(0) in ("float", "double"):
+                self.float_fields[base_slot.name()] = (ctypes_at[0], at[0][1])
             if 0 in at:
                 self.base_fields[base_slot.name()] = at[0]
                 self._field_float(base_slot.name(), entry, 0, at[0][1], base_slot.width * 8)
@@ -844,11 +912,59 @@ class CWriter:
                 f = at.get(rel)
                 if f is not None and f[1] == sl.width * 8:
                     self.stack_fields[sl.name()] = f"{base_slot.name()}.{f[0]}"
+                    if ctypes_at.get(rel) in ("float", "double"):
+                        self.float_fields[sl.name()] = (ctypes_at[rel], f[1])
                     self._field_float(sl.name(), entry, rel, f[1], sl.width * 8)
                 elif sl.kind == "local":
                     # a word of the struct that is not one field (copied a word at a time): its
                     # bytes there, not a variable of its own
                     self.stack_puns[sl.name()] = (base_slot.name(), rel, sl.width * 8)
+
+    def _bit_built_not_floats(self, fparams):
+        """A variable wider than the float read out of its low bits, and built only with integer
+        bit operations (`x | y << 32`: two floats packed in a 64-bit register), holds bits, not a
+        float: its lanes are read as floats where they are (`*(float *)&v1`)."""
+        defs: dict[str, list] = {}
+        for st in self.p.fn.stmts():
+            if isinstance(st, Assign) and isinstance(st.dst, (Var, StackVar)):
+                defs.setdefault(st.dst.name, []).append(st.src)
+            else:
+                for d in ir.stmt_defs(st):
+                    if isinstance(d, (Var, StackVar)):
+                        defs.setdefault(d.name, []).append(None)
+        for name, w in list(self.ftypes.items()):
+            srcs = defs.get(name)
+            if name in fparams or not srcs or any(x is None for x in srcs):
+                continue
+            if all(isinstance(x, BinOp) and x.op in ("|", "<<", ">>u", "&") and x.bits > w and
+                   not is_float_expr(x) for x in srcs):
+                del self.ftypes[name]
+
+    def _floats_into_fields(self):
+        """A variable only ever copied whole into float / double variables (a stack struct's float
+        field, a struct argument's float part) holds one: RISC-V loads a double constant with `ld`
+        into an integer register, then stores it."""
+        while True:
+            into: dict[str, int] = {}
+            other: set[str] = set()
+            for st in self.p.fn.stmts():
+                if isinstance(st, Assign) and isinstance(st.dst, (Var, StackVar)) and st.dst.name in self.ftypes \
+                        and isinstance(st.src, (Var, StackVar)) and st.src.bits == st.dst.bits:
+                    into[st.src.name] = st.dst.bits
+                    continue
+                for top in ir.stmt_exprs(st):
+                    if isinstance(st, Assign) and top is st.dst:
+                        continue
+                    for e in ir.walk(top):
+                        if isinstance(e, (Var, StackVar)):
+                            other.add(e.name)
+            new = [(n, b) for n, b in into.items() if n not in other and n not in self.ftypes and b in (32, 64)
+                   and not (self.types.get(n) is not None and self.types[n].ptr)]
+            if not new:
+                return
+            for name, bits in new:
+                self.ftypes[name] = bits
+                self.types[name] = CType(float_ctype(bits))
 
     def _field_float(self, slot: str, entry: dict, rel: int, bits: int, width: int):
         """A stack struct's float / double field: the slot holding it is one (`var_b8.x = 1.0`,
@@ -890,7 +1006,7 @@ class CWriter:
         if n and "(" in n:                      # demangled C++: `Cls::method(int)` -> `Cls::method`
             from ..demangle import short_name
             n = short_name(n)
-        return base_name(n) if n else None
+        return _c_ident(base_name(n)) if n else None
 
     def _user_format(self, c: Const) -> str | None:
         """The number as the user chose to show it (H / R / B on the number), keyed by the value as shown."""
@@ -1165,6 +1281,17 @@ class CWriter:
             sp = self._vfp_param(e)
             if sp is not None:
                 return self.vname(sp)
+        if w in (32, 64):
+            lane = self._agg_lane(e, w, True)
+            if lane is not None:                # a float field out of its struct's register: `a1.y`
+                return lane
+            lane = self._float_lane(e, w)
+            if lane is not None:
+                return lane
+            if isinstance(e, Extract):
+                x = lane_of(e, 0, w)            # (a float that was packed into a wider value: that float)
+                if x is not None and not isinstance(x, (Extract, Cast)) and x is not e:
+                    return self.fexpr(x, prec, w)
         e = self._unwrap_float(e, True)
         while _x87_conv(e) and not isinstance(self._unwrap_float(e.args[0], True), (Const, Load)):
             e = self._unwrap_float(e.args[0], True)         # (see _fintrinsic)
@@ -1175,6 +1302,17 @@ class CWriter:
             fw = 32 if w == 32 else 80 if w == 80 and e.bits == 80 else 64    # (a double where a long double goes)
             v = literal(e.value & ((1 << fw) - 1), fw)
             return f"({v})" if v.startswith("-") and prec > PREC_UNARY else v
+        v = e.a if isinstance(e, Cast) and e.kind == "low" and isinstance(e.a, (Var, StackVar)) else e
+        if isinstance(v, (Var, StackVar)) and w in (32, 64) and v.bits >= w and not self._lv_float(v) and \
+                v.name not in self.__dict__.get("agg_fields", {}) and \
+                v.name not in self.__dict__.get("stack_fields", {}) and \
+                v.name not in self.__dict__.get("base_fields", {}) and \
+                v.name not in self.__dict__.get("stack_puns", {}):
+            t = self.types.get(v.name)
+            if t is None or not (t.ptr or t.base.startswith("struct ")):
+                # an integer variable read as a float: its bits are one (conversions are sitofp)
+                text = f"*({float_ctype(w)} *)&{self.vname(v.name)}"
+                return f"({text})" if prec > PREC_UNARY else text
         if isinstance(e, Load) and e.bits in (32, 64, 80):
             from .fpconst import _ro_value
             c = _ro_value(self.an, e)
@@ -1185,6 +1323,8 @@ class CWriter:
             raw = f"*({int_type(e.bits)} *)"
             if text.startswith(raw):
                 text = f"*({ft} *)" + text[len(raw):]
+            elif text.startswith(f"(({int_type(e.bits)} *)"):     # (`((int64_t *)&v)[1]`: a double there)
+                text = f"(({ft} *)" + text[len(f"(({int_type(e.bits)} *)"):]
             return f"({text})" if prec > PREC_UNARY and text.startswith("*") else text
         return self.expr(e, prec)
 
@@ -1285,6 +1425,91 @@ class CWriter:
         k = int(hi) ^ (getattr(self.an.bin, "endian", "little") == "big")
         return f"((unsigned int *)&{self.vname(x.name)})[{k}]"
 
+    def _agg_lane(self, e: Expr, w: int, want_float: bool) -> str | None:
+        """A field of a struct read out of the bits or lanes of its register (aggabi), for a
+        float (`want_float`) or an integer of `w` bits: `a1.y`. None: not such a read."""
+        agg_fields = self.__dict__.get("agg_fields")
+        lanes = self.__dict__.get("lane_params")
+        if not agg_fields and not lanes:
+            return None
+        if w == 64 and self.p.arch.bits == 32 and agg_fields:
+            pair = self._agg_pair_field(e)
+            if pair is not None:
+                return pair
+        x = lane_of(e, 0, w)
+        if x is None:
+            return None
+        if lanes and isinstance(x, Extract) and isinstance(x.a, (Var, StackVar)) and (x.a.name, x.lo) in lanes:
+            return lanes[(x.a.name, x.lo)]
+        if isinstance(x, Cast) and x.kind == "low":
+            var, at = x.a, 0
+        elif isinstance(x, Extract):
+            var, at = x.a, x.lo
+        elif isinstance(x, (Var, StackVar)) and x.bits == w:
+            var, at = x, 0
+        else:
+            return None
+        if not isinstance(var, (Var, StackVar)) or var.name not in agg_fields or at % 8:
+            return None
+        root, piece = agg_fields[var.name]
+        if piece.field is not None:
+            return None if at or w != piece.bits or piece.float != want_float else None
+        st = self._agg_struct(root)
+        if st is None:
+            return None
+        f = next(((name, b * 8, ct) for o, b, ct, name in st.fields if o == piece.off + at // 8), None)
+        if f is None or f[1] != w or (f[2] in ("float", "double")) != want_float:
+            return None
+        return f"{self.vname(root)}.{f[0]}"
+
+    def _float_lane(self, e: Expr, w: int) -> str | None:
+        """A float read out of part of a wider variable that holds a double or a struct's
+        register (a spilled `struct { float x, y; }`): `((float *)&var_28)[1]`."""
+        x = lane_of(e, 0, w) if isinstance(e, (Cast, Extract, BinOp)) else None
+        if isinstance(x, Cast) and x.kind == "low" and isinstance(x.a, (Var, StackVar)):
+            v, at = x.a, 0
+        elif isinstance(x, Extract) and isinstance(x.a, (Var, StackVar)):
+            v, at = x.a, x.lo
+        else:
+            return None
+        held = self.ftypes.get(v.name)
+        if at % w or not (held is not None and held > w or held is None and at) or \
+                v.name in self.__dict__.get("agg_fields", {}):
+            return None
+        t = self.types.get(v.name)
+        if t is not None and (t.ptr or t.base.startswith("struct ")):
+            return None
+        k = at // w
+        ft = float_ctype(w)
+        return f"*({ft} *)&{self.vname(v.name)}" if k == 0 else f"(({ft} *)&{self.vname(v.name)})[{k}]"
+
+    def _agg_pair_field(self, e: Expr) -> str | None:
+        """32-bit ARM: an 8-byte field (a double, a long long) of a struct read out of the two
+        registers that hold its words (`vmov d6, r2, r3`): `a1.v`."""
+        parts = []
+        for bit in (0, 32):
+            x = lane_of(e, bit, 32)
+            v = x.a if isinstance(x, Cast) and x.kind == "low" else x
+            if not isinstance(v, (Var, StackVar)) or v.bits != 32 or v.name not in self.agg_fields:
+                return None
+            parts.append(self.agg_fields[v.name])
+        (r0, p0), (r1, p1) = parts
+        if r0 != r1 or p1.off != p0.off + 4:
+            return None
+        st = self._agg_struct(r0)
+        f = next((name for o, b, ct, name in st.fields if o == p0.off and b == 8), None) if st else None
+        return f"{self.vname(r0)}.{f}" if f else None
+
+    def _agg_struct(self, root: str):
+        """The struct (aggabi._Struct) a parameter `__aggK` or a call result `__rK` is."""
+        from .aggabi import struct_of
+        if root.startswith("__agg") and self._agg is not None:
+            return struct_of(self.an, self._agg.params[int(root[5:])].ctype)
+        for plan, base in self.__dict__.get("agg_calls", {}).values():
+            if base == root:
+                return struct_of(self.an, plan.ret)
+        return None
+
     def _packed_field(self, e: Expr) -> str | None:
         """A field read out of a struct parameter's register that several fields share (aggabi):
         `(int)P` -> `a1.a`, `(int)(P >> 32)` -> `a1.b`, `P >> 32` (the top field, widened) ->
@@ -1370,6 +1595,14 @@ class CWriter:
             if slot is not None and slot.kind == "buffer":
                 return self.vname(e.name), PREC_POSTFIX
             return f"&{self.vname(e.name)}", PREC_UNARY
+        if isinstance(e, Load) and isinstance(e.addr, Const) and e.bits in (32, 64):
+            # an unnamed constant in read-only data read as an integer (the bits of a double
+            # `ld` into an integer register): its value, not the address (wrong once relocated)
+            from .fpconst import _ro_value
+            c = _ro_value(self.an, e)
+            if c is not None and self.symbol(e.addr.value) is None and self.string(e.addr.value) is None and \
+                    self.an.bin.section_at(c.value) is None:
+                return self._num(c), PREC_POSTFIX
         if isinstance(e, Load):
             text = self.mem(e.addr, e.bits)
             return text, PREC_UNARY if text.startswith("*") else PREC_POSTFIX
@@ -1406,9 +1639,12 @@ class CWriter:
                     f"{sub(e.b, PREC_TERNARY)}"), PREC_TERNARY
         if isinstance(e, Intrinsic) and (e.name in self._FCASTS or e.name in FP_INTRINSICS):
             return self._fintrinsic(e)
+        if isinstance(e, Intrinsic) and e.name == "fbits":
+            text = self._fbits(e)
+            return text, PREC_UNARY if text.startswith("*") else PREC_POSTFIX
         if isinstance(e, Intrinsic) and e.name.startswith(STRUCT):
             return self._struct_value(e), PREC_POSTFIX
-        if isinstance(e, Intrinsic) and e.name.startswith("resultat:"):
+        if isinstance(e, Intrinsic) and e.name.startswith(("resultat:", "structret:")):
             return self._expr(e.args[0])             # (an indirect result's place: its address)
         if isinstance(e, Intrinsic) and e.name.startswith(STRUCT_COPY):
             # the struct there, by value: `buf_48` (a local of that struct), `*p`, else the bytes
@@ -1420,7 +1656,10 @@ class CWriter:
                 if own is not None and own[0] == name:
                     return self.expr(a)[1:], PREC_POSTFIX
                 return f"*(struct {name} *){self.expr(a, PREC_UNARY)}", PREC_UNARY
-            return f"*{self.expr(a, PREC_UNARY)}", PREC_UNARY
+            t = self.types.get(a.name) if isinstance(a, (Var, StackVar)) else None
+            if t is not None and t.ptr == 1 and t.base == f"struct {name}":
+                return f"*{self.expr(a, PREC_UNARY)}", PREC_UNARY
+            return f"*(struct {name} *){self.expr(a, PREC_UNARY)}", PREC_UNARY
         if isinstance(e, Intrinsic):
             name = _sse_name(e.name, e.bits) or f"__{e.name}"
             return f"{name}({', '.join(self.expr(a) for a in e.args)})", PREC_POSTFIX
@@ -1437,20 +1676,40 @@ class CWriter:
         if plan.ret_memory:
             rest = ir.Call(c.target, c.args[1:], c.bits, tuple((k - 1, w) for k, w in c.fargs if k))
             dst = c.args[0] if c.args else None
+            if isinstance(dst, Intrinsic) and dst.name.startswith("structret:"):
+                dst = dst.args[0]
             target = self.expr(dst)
-            lhs = target[1:] if target.startswith("&") else f"*{self.expr(dst, PREC_UNARY)}"
+            ret = self.an.resolve_type(plan.ret).strip()
+            own = self.__dict__.get("stack_structs", {}).get(dst.offset) if isinstance(dst, StackAddr) else None
+            if target.startswith("&") and (own is not None and f"struct {own[0]}" == ret or
+                                           not isinstance(dst, StackAddr)):
+                lhs = target[1:]
+            elif isinstance(dst, StackAddr) and target.startswith("&"):
+                lhs = f"*({ret} *){target}"         # (a local of another type: its bytes)
+            elif isinstance(dst, StackAddr):        # (a place reused for several types: its bytes)
+                lhs = f"*({ret} *){self.expr(dst, PREC_UNARY)}"
+            else:
+                t = self.types.get(dst.name) if isinstance(dst, (Var, StackVar)) else None
+                if t is not None and t.ptr == 1 and t.base == ret:
+                    lhs = f"*{self.expr(dst, PREC_UNARY)}"
+                else:                           # (an address into some other object: its bytes)
+                    lhs = f"*({ret} *)({self.expr(dst)})"
             return f"{lhs} = {self.call(rest)};"
         return f"{self.vname(base)} = {self.call(c)};"
 
     def _agg_float_parts(self):
         """A variable passed as a struct's float / double part (aggabi) is one."""
-        from .aggabi import part_floats
+        from .aggabi import part_fields, part_floats
         for st in self.p.fn.stmts():
             for top in ir.stmt_exprs(st):
                 for e in ir.walk(top):
                     if not (isinstance(e, Intrinsic) and e.name.startswith(STRUCT)):
                         continue
-                    for a, fl in zip(e.args, part_floats(self.an, e.name[len(STRUCT):], len(e.args))):
+                    name = e.name[len(STRUCT):]
+                    layout = part_fields(self.an, name, len(e.args)) or [[]] * len(e.args)
+                    for a, fl, fields in zip(e.args, part_floats(self.an, name, len(e.args)), layout):
+                        if len(fields) > 1:
+                            continue            # (floats sharing the register: its lanes, not one double)
                         if fl and isinstance(a, (Var, StackVar)) and a.bits in (32, 64) and a.name not in self.ftypes:
                             self.ftypes[a.name] = a.bits
                             self.types[a.name] = CType(float_ctype(a.bits))
@@ -1462,7 +1721,34 @@ class CWriter:
         floats = part_floats(self.an, name, len(e.args))
         layout = part_fields(self.an, name, len(e.args)) or [[]] * len(e.args)
         parts = []
-        for a, fl, fields in zip(e.args, floats, layout):
+        args = list(e.args)
+        for k, (a, fl, fields) in enumerate(zip(args, floats, layout)):
+            if not fields:
+                continue                        # (the second word of an 8-byte field: see below)
+            if not fl and len(fields) == 1 and fields[0][1] > a.bits and k + 1 < len(args):
+                # 32-bit ARM: an 8-byte field across two words (r2:r3): both, as one value
+                b = args[k + 1]
+                a = BinOp("|", Cast("zext", a, 64) if a.bits < 64 else a,
+                          BinOp("<<", Cast("zext", b, 64) if b.bits < 64 else b, Const(32, 8), 64), 64)
+                ct = fields[0][2]
+                parts.append(self._as_float(a, 64) if ct in ("float", "double") else self.expr(a))
+                continue
+            if fl and len(fields) > 1:
+                # floats sharing an SSE register: its 32-bit lanes (`unpcklps` of the two results)
+                for shift, bits, ct in fields:
+                    x = lane_of(a, shift, bits)
+                    if x is None:
+                        x = Extract(a, shift, bits) if shift else Cast("low", a, bits)
+                    parts.append(self.fexpr(x, 0, bits) if ct in ("float", "double") else self.expr(x))
+                continue
+            if not fl and len(fields) == 1 and fields[0][2] in ("float", "double"):
+                # one float alone in an integer register (RISC-V `struct { float x, y, z; }`'s z): its bits
+                shift, bits, _ = fields[0]
+                x = lane_of(a, shift, bits)
+                if x is None:
+                    x = Extract(a, shift, bits) if shift else Cast("low", a, bits) if a.bits > bits else a
+                parts.append(self.fexpr(x, 0, bits))
+                continue
             if fl or len(fields) <= 1 and not (fields and fields[0][0]):
                 parts.append(self.fexpr(a, 0, min(a.bits, 64)) if fl else self.expr(a))
                 continue
@@ -1470,6 +1756,12 @@ class CWriter:
             # of `x | y << 32` the term that holds them (`y`)
             for shift, bits, ct in fields:
                 t = ct or int_type(bits)
+                if ct in ("float", "double"):   # (a float among integers in one register: its bits)
+                    x = lane_of(a, shift, bits)
+                    if x is None:
+                        x = Extract(a, shift, bits) if shift else Cast("low", a, bits)
+                    parts.append(self.fexpr(x, 0, bits))
+                    continue
                 term, at = _bits_term(a, shift, bits)
                 if isinstance(term, Const):     # (a constant's bits there: `7`)
                     v = (term.value >> at) & ((1 << bits) - 1)
@@ -1515,7 +1807,54 @@ class CWriter:
             return self._has_ptr(e.a) or self._has_ptr(e.b)
         return False
 
+    def _float_operand(self, x: Expr) -> Expr | None:
+        """`x` of an integer operation when it is a float (a float variable, a float result):
+        `fbits(x)`, its bits as an integer of the same width, widened as `x` is."""
+        core, wrap = x, []
+        while isinstance(core, Cast) and core.kind in ("zext", "low"):
+            wrap.append(core)
+            core = core.a
+        w = self.ftypes.get(core.name) if isinstance(core, (Var, StackVar)) else core.bits if is_float_expr(core) \
+            else None
+        if w is not None and isinstance(core, (Var, StackVar)):
+            t = self.types.get(core.name)           # (what it is declared as: a float in d0 is 32 bits)
+            if t is not None and not t.ptr and t.base in ("float", "double"):
+                w = 32 if t.base == "float" else 64
+        agg = self.__dict__.get("agg_fields", {}).get(core.name) if isinstance(core, (Var, StackVar)) else None
+        if agg is not None:             # a struct's float field in its own register (an AArch64 HFA)
+            w = agg[1].bits if agg[1].float and agg[1].field is not None else None
+        if w not in (32, 64):
+            return None
+        out: Expr = Intrinsic("fbits", (core,), w)
+        return Cast("zext", out, x.bits) if x.bits > w else Cast("low", out, x.bits) if x.bits < w else out
+
+    def _as_float(self, e: Expr, w: int) -> str:
+        """Bits as a float of `w` bits: a float expression as it is, a field or a variable's
+        bits read as one, else through a union (`((union { uint64_t u; double f; }){ x }).f`)."""
+        if is_float_expr(e) or self._lv_float(e):
+            return self.fexpr(e, 0, w)
+        f = self._agg_lane(e, w, True) if w in (32, 64) else None
+        if f is not None:
+            return f
+        if isinstance(e, (Var, StackVar)) and e.bits == w:
+            return f"*({float_ctype(w)} *)&{self.vname(e.name)}"
+        if isinstance(e, Const):
+            return self.fexpr(e, 0, w)
+        return f"((union {{ {int_type(w, True)} u; {float_ctype(w)} f; }}){{ {self.expr(e)} }}).f"
+
+    def _fbits(self, e: Intrinsic) -> str:
+        """A float's bits as an integer: `*(uint32_t *)&v`, or through a union for a value."""
+        x, w = e.args[0], e.bits
+        u = int_type(w, True)
+        if isinstance(x, (Var, StackVar)):
+            return f"*({u} *)&{self.vname(x.name)}"
+        return f"((union {{ {float_ctype(w)} f; {u} u; }}){{ {self.fexpr(x, 0, w)} }}).u"
+
     def _binop(self, e: BinOp) -> tuple[str, int]:
+        if e.op in ("|", "^", "&", "<<", ">>u", ">>s", "+", "-", "*") and e.op[0] != "f":
+            fa, fb = self._float_operand(e.a), self._float_operand(e.b) if e.op != "<<" or True else None
+            if fa is not None or fb is not None:
+                return self._binop(BinOp(e.op, fa or e.a, fb or e.b, e.bits))
         bf = self.bitfield(e) if e.op in ("&", ">>u") else None
         if bf is not None:                        # `p->ihl`
             return bf, PREC_POSTFIX
@@ -1900,6 +2239,8 @@ class CWriter:
 
     # --------------------------------------------------------- statements
     def stmt(self, s) -> str | None:
+        if id(s) in self.__dict__.get("agg_alias_stmts", ()):
+            return None                         # (a copy of a struct's register: see _agg_aliases)
         if isinstance(s, Assign):
             if isinstance(s.src, ir.Phi):
                 return None
@@ -1924,6 +2265,9 @@ class CWriter:
                     return f"{lhs}{src.op}{src.op};"
                 name = self._enum_text(s.dst, b) if src.op in ("&", "|", "^") else None
                 return f"{lhs} {BIN[src.op][0]}= {name or self.expr(b)};"
+            moved = self._bit_move(s.dst, src, lhs)
+            if moved is not None:
+                return moved
             if self._float_var(s.dst):
                 return f"{lhs} = {self.fexpr(src, 0, s.dst.bits if s.dst.bits in (32, 64, 80) else None)};"
             name = self._enum_text(s.dst, _bare(src))
@@ -1935,9 +2279,29 @@ class CWriter:
             if bf is not None:
                 return ", ".join(t.rstrip(";") for t in bf) + ";"
             name = self._enum_text(ir.Load(s.dst, s.bits), _bare(s.src))
-            return f"{self.mem(s.dst, s.bits)} = {name or self.expr(s.src)};"
+            lhs = self.mem(s.dst, s.bits)
+            src = self._unwrap_float(s.src)
+            agg = self.__dict__.get("agg_fields", {}).get(src.name) if isinstance(src, (Var, StackVar)) else None
+            agg_float = agg is not None and agg[1].float and agg[1].field is not None and agg[1].bits == s.bits
+            if name is None and s.bits in (32, 64) and (src.bits == s.bits or agg_float) and \
+                    (self._float_var(src) or is_float_expr(src) or agg_float):
+                # a float stored whole into memory typed as an integer: its bits, not the number
+                raw = f"*({_mem_type(s.bits)} *)"
+                if lhs.startswith(raw):
+                    return f"*({float_ctype(s.bits)} *){lhs[len(raw):]} = {self.fexpr(src, 0, s.bits)};"
+                raw = f"(({_mem_type(s.bits)} *)"
+                if lhs.startswith(raw):
+                    return f"(({float_ctype(s.bits)} *){lhs[len(raw):]} = {self.fexpr(src, 0, s.bits)};"
+            if name is None and lhs.startswith(("*(int", "*(uint", "((int", "((uint", "*(unsigned", "((unsigned")):
+                fb = self._float_operand(s.src)
+                if fb is not None and fb.bits == s.bits:
+                    return f"{lhs} = {self.expr(fb)};"     # (a float's bits into integer memory)
+            return f"{lhs} = {name or self.expr(s.src)};"
         if isinstance(s, CallStmt) and id(s) in self.agg_calls:
             return self._agg_call_stmt(s)
+        if isinstance(s, CallStmt) and not s.defs and self.an.bin.format in ("PE", "COFF") and \
+                base_name(self._callee_name(s.call) or "") == "__main" and self._is_main():
+            return None             # (MinGW's static constructors, run first thing in main)
         if isinstance(s, CallStmt):
             text = self.call(s.call)
             from .fpabi import callee_ret
@@ -1955,6 +2319,53 @@ class CWriter:
         if isinstance(s, Unknown):
             return f'__asm("{s.text}");'
         return f"/* {s} */"
+
+    def _lv_float_mem(self, lhs: str) -> bool:
+        """The memory written is a float: `*(float *)...`, `((double *)...)[k]`, a float field."""
+        return lhs.startswith(("*(float *)", "*(double *)", "((float *)", "((double *)"))
+
+    def _lv_float(self, e: Expr) -> bool:
+        """A variable, or a stack struct's float field, that holds a float / double."""
+        if not isinstance(e, (Var, StackVar)):
+            return False
+        if e.name in self.ftypes:
+            return True
+        f = self.__dict__.get("float_fields", {}).get(e.name)
+        return f is not None and f[1] == e.bits
+
+    def _bit_move(self, dst: Expr, src: Expr, lhs: str) -> str | None:
+        """An integer variable copied into a float place, or a float into an integer variable: the
+        bits move (the IR converts only with sitofp / fptosi), as `*(double *)&v`."""
+        if dst.bits not in (32, 64) or not isinstance(dst, (Var, StackVar)):
+            return None
+        bare = self._unwrap_float(src)
+        if isinstance(bare, Cast) and bare.kind == "low" and bare.bits == dst.bits and \
+                isinstance(bare.a, (Var, StackVar)) and bare.a.name in self.__dict__.get("agg_fields", {}):
+            bare = bare.a
+        dst_f = self._lv_float(dst)
+        agg = self.__dict__.get("agg_fields", {}).get(bare.name) if isinstance(bare, (Var, StackVar)) else None
+        if dst_f and agg is not None and agg[1].field is None and bare.bits >= dst.bits:
+            # a struct's register copied whole (a spill of `struct { float x, y; }`): its bytes
+            root, piece = agg
+            at = f"&{self.vname(root)}" if not piece.off else f"((char *)&{self.vname(root)} + {piece.off})"
+            return f"{lhs} = *({float_ctype(dst.bits)} *){at};"
+        if dst_f and isinstance(bare, (Var, StackVar)) and bare.bits == dst.bits and not self._lv_float(bare):
+            t = self.types.get(bare.name)
+            if t is not None and (t.ptr or t.base.startswith("struct ")):
+                return None
+            if agg is not None or bare.name in self.__dict__.get("stack_puns", {}):
+                return None
+            return f"{lhs} = *({float_ctype(dst.bits)} *)&{self.vname(bare.name)};"
+        if dst_f or dst.name in self.__dict__.get("agg_fields", {}):
+            return None
+        t = self.types.get(dst.name)
+        if t is not None and (t.ptr or t.base.startswith("struct ")):
+            return None
+        fb = self._float_operand(src if not (isinstance(src, Cast) and src.kind == "zext") else src.a)
+        if fb is not None and fb.bits <= dst.bits:
+            # a float's bits into an integer variable (AArch64 `fmov w1, s0`; `bfi` packs them)
+            return f"{lhs} = {self.expr(fb)};"
+        return None
 
     def _implicit(self, dst: Expr, src: Expr) -> bool:
         """Assignment converts integers implicitly: `int64_t x = (int64_t)i` -> `x = i`."""
@@ -2098,6 +2509,7 @@ class CWriter:
         if "(" in name:
             from ..demangle import short_name
             name = short_name(name)
+        name = _c_ident(name)
         params = []
         plan = self._agg
         spelled_agg = (self.an.user_types.get("prototypes", {}).get(name) or {}).get("spelled") if plan else None
@@ -2105,6 +2517,9 @@ class CWriter:
             for k, prm in enumerate(plan.params):
                 if prm.is_struct:
                     params.append(f"{prm.ctype} {self.vname(f'__agg{k}')}")
+                    continue
+                if prm.lane:
+                    params.append(f"{prm.ctype} a{k + 1}")
                     continue
                 r = self._agg_vars[prm.loc]
                 t = self.types.get(r) or CType(int_type(self.ptr_bits))
@@ -2224,9 +2639,11 @@ class CWriter:
         self.emit("{", None, 0)
         self._bitfield_stores()
         self._find_stack_structs()
+        self._floats_into_fields()
         self.declarations(1)
         body = _flatten(self.p.tree)
-        if body and isinstance(body[-1], Ret) and body[-1].stmt.value is None:
+        if body and isinstance(body[-1], Ret) and body[-1].stmt.value is None and \
+                not (self._agg is not None and self._agg.ret_memory):
             body.pop()            # `return;` at the end of a void function says nothing
         self.node(Seq(body), 1)
         self._drop_unit_reads()
@@ -2399,6 +2816,102 @@ def _bit_range(e: Expr) -> tuple[int, int]:
         (a0, a1), (b0, b1) = _bit_range(e.a), _bit_range(e.b)
         return min(a0, b0), max(a1, b1)
     return 0, e.bits
+
+
+_LANE_ARITH = {"addps": "f+", "subps": "f-", "mulps": "f*", "divps": "f/"}
+
+
+def lane_of(e: Expr, bit: int, w: int, depth: int = 0) -> Expr | None:
+    """Bits [bit, bit + w) of `e` as a value of their own: the 32-bit lanes of an SSE register
+    through gcc's shuffles (`shufps`, `unpcklps`, `movlhps`, `movshdup`), packed arithmetic
+    (`mulps`: the lanes' product), shifts and masks of its bits (`movq rax, xmm0; shr rax, 32`),
+    and what was packed with `|`. A variable's bits there: `Extract(v, bit, w)` (`low` at 0).
+    None: not known."""
+    if depth > 24 or bit < 0 or bit + w > e.bits:
+        return None
+    x = _lane_of(e, bit, w, depth)
+    return e if x is None and bit == 0 and e.bits == w else x
+
+
+def _lane_of(e: Expr, bit: int, w: int, depth: int) -> Expr | None:
+    if isinstance(e, BinOp) and e.op in ("&", "|", "^") and isinstance(e.a, Const) and not isinstance(e.b, Const):
+        e = BinOp(e.op, e.b, e.a, e.bits)
+    if isinstance(e, Const):
+        return Const((e.value >> bit) & ((1 << w) - 1), w)
+    if isinstance(e, Cast) and e.kind == "low":
+        return lane_of(e.a, bit, w, depth + 1)
+    if isinstance(e, Cast) and e.kind == "zext":
+        if bit + w <= e.a.bits:
+            return lane_of(e.a, bit, w, depth + 1)
+        return Const(0, w) if bit >= e.a.bits else None
+    if isinstance(e, Cast) and e.kind == "sext" and bit + w <= e.a.bits:
+        return lane_of(e.a, bit, w, depth + 1)          # (RISC-V `fmv.x.w`: a float's bits, widened)
+    if isinstance(e, Extract):
+        return lane_of(e.a, e.lo + bit, w, depth + 1)
+    if isinstance(e, BinOp) and isinstance(e.b, Const):
+        k = e.b.value
+        if e.op == "<<":
+            if bit >= k:
+                return lane_of(e.a, bit - k, w, depth + 1)
+            return Const(0, w) if bit + w <= k else None
+        if e.op == ">>u" and bit + k + w <= e.a.bits:
+            return lane_of(e.a, bit + k, w, depth + 1)
+        if e.op == "&":
+            span = ((1 << w) - 1) << bit
+            if k & span == span:
+                return lane_of(e.a, bit, w, depth + 1)
+            if not k & span:
+                return Const(0, w)
+    if isinstance(e, BinOp) and e.op == "|":
+        span = (bit, bit + w)
+        terms, todo = [], [e]
+        while todo:
+            t = todo.pop()
+            if isinstance(t, BinOp) and t.op == "|" and t.bits == e.bits:
+                todo += [t.a, t.b]
+            else:
+                terms.append(t)
+        hit = [t for t in terms if _bit_range(t)[0] < span[1] and _bit_range(t)[1] > span[0]]
+        if len(hit) == 1:
+            return lane_of(hit[0], bit, w, depth + 1)
+        if not hit:
+            return Const(0, w)
+        return None
+    if isinstance(e, Intrinsic) and w == 32 and bit % 32 == 0 and e.bits == 128:
+        m = e.name
+        avx = m.startswith("v")
+        base = m[1:] if avx else m
+        args = e.args[1:] if avx and len(e.args) >= 3 else e.args
+        k = bit // 32
+
+        def lane(x: Expr, j: int):
+            return lane_of(x, 32 * j, 32, depth + 1) if x.bits >= 32 * (j + 1) else None
+        if base in _LANE_ARITH and len(args) >= 2:
+            a, b = lane(args[0], k), lane(args[1], k)
+            return BinOp(_LANE_ARITH[base], a, b, 32) if a is not None and b is not None else None
+        if base == "shufps" and len(args) >= 3 and isinstance(args[-1], Const):
+            imm = args[-1].value
+            src = args[0] if k < 2 else args[1]
+            return lane(src, (imm >> (2 * k)) & 3)
+        if base == "unpcklps" and len(args) >= 2:
+            return lane(args[k % 2], k // 2)
+        if base == "unpckhps" and len(args) >= 2:
+            return lane(args[k % 2], 2 + k // 2)
+        if base == "movlhps" and len(args) >= 2:
+            return lane(args[k // 2], k % 2)
+        if base == "movhlps" and len(args) >= 2:
+            return lane(args[1], k + 2) if k < 2 else lane(args[0], k)
+        if base in ("movshdup", "movsldup") and args:
+            return lane(args[-1], (k | 1) if base == "movshdup" else (k & ~1))
+        return None
+    if isinstance(e, Load) and bit % 8 == 0 and w % 8 == 0:
+        # (little-endian: the bytes at that offset)
+        return Load(e.addr if not bit else BinOp("+", e.addr, Const(bit // 8, e.addr.bits), e.addr.bits), w)
+    if isinstance(e, (Var, StackVar, Reg)):
+        if bit == 0 and e.bits == w:
+            return e
+        return Cast("low", e, w) if bit == 0 else Extract(e, bit, w)
+    return None
 
 
 def _bits_term(e: Expr, shift: int, bits: int) -> tuple[Expr, int]:

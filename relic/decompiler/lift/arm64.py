@@ -556,6 +556,23 @@ class Arm64Lifter:
         srcs = tuple(self.operand(o, self.width(o)) for o in ops[1:] if o.type in (OP_REG, OP_IMM))
         self.write_reg(self.name(ops[0]), Intrinsic(i.mnemonic, srcs, self.width(ops[0])))
 
+    def _scalar_shift(self, i, ops, op: str):
+        """`ushr d2, d0, #32` / `shl d0, d1, #8`: a 64-bit shift of an FP register's bits (gcc
+        takes a pair of floats apart this way); the vector forms stay opaque."""
+        if len(ops) != 3 or self._fw(ops[0]) != 64 or self._fw(ops[1]) != 64 or ops[2].type != OP_IMM:
+            return self._opaque(i, ops)
+        a = self.resize(self.read_reg(self.name(ops[1])), 64)
+        self.write_reg(self.name(ops[0]), BinOp(op, a, Const(ops[2].imm, 8), 64))
+
+    def _i_ushr(self, i, ops):
+        self._scalar_shift(i, ops, ">>u")
+
+    def _i_sshr(self, i, ops):
+        self._scalar_shift(i, ops, ">>s")
+
+    def _i_shl(self, i, ops):
+        self._scalar_shift(i, ops, "<<")
+
     def _i_fmov(self, i, ops):
         """Bit-exact moves between general and FP registers, FP immediates as their bits."""
         dst, src = ops[0], ops[1]
@@ -695,9 +712,13 @@ class Arm64Lifter:
 
     def _cvt_from_int(self, i, ops, kind: str):
         w = self._fw(ops[0])
-        if w is None or len(ops) != 2 or ops[1].type != OP_REG:
-            return self._opaque(i, ops)                  # vector or fixed-point forms
-        self.write_reg(self.name(ops[0]), Intrinsic(kind, (self.read_reg(self.name(ops[1])),), w))
+        fixed = len(ops) == 3 and ops[2].type == OP_IMM and 0 < ops[2].imm <= 64
+        if w is None or not (len(ops) == 2 or fixed) or ops[1].type != OP_REG:
+            return self._opaque(i, ops)                  # vector forms
+        v = Intrinsic(kind, (self.read_reg(self.name(ops[1])),), w)
+        if fixed:                                        # `scvtf s0, w0, #1`: fixed point, 1 fraction bit
+            v = BinOp("f/", v, Const(from_float(float(1 << ops[2].imm), w), w), w)
+        self.write_reg(self.name(ops[0]), v)
 
     def _i_scvtf(self, i, ops):
         self._cvt_from_int(i, ops, "sitofp")
@@ -706,10 +727,13 @@ class Arm64Lifter:
         self._cvt_from_int(i, ops, "uitofp")
 
     def _cvt_to_int(self, i, ops, kind: str, rnd: str | None = None):
-        sw = self._fw(ops[1]) if len(ops) == 2 else None
+        fixed = len(ops) == 3 and ops[2].type == OP_IMM and 0 < ops[2].imm <= 64 and rnd is None
+        sw = self._fw(ops[1]) if len(ops) == 2 or fixed else None
         if sw is None or ops[0].vas:
             return self._opaque(i, ops)
         x = self._fsrc(ops[1], sw)
+        if fixed:                       # `fcvtzs x2, d0, #2`: to fixed point, 2 fraction bits
+            x = BinOp("f*", x, Const(from_float(float(1 << ops[2].imm), sw), sw), sw)
         if rnd is not None:
             x = Intrinsic(rnd if sw == 64 else rnd + "f", (x,), sw)
         self.write_reg(self.name(ops[0]), Intrinsic(kind, (x,), self.width(ops[0])))
@@ -938,6 +962,46 @@ class Arm64Lifter:
             self.emit(Store(i.addr, BinOp("+", base, Const(size, 64), 64), b))
         if wb is not None:
             self.write_reg(*wb)
+
+    _VAS64 = {a64.ARM64_VAS_8B, a64.ARM64_VAS_4H, a64.ARM64_VAS_2S, a64.ARM64_VAS_1D}
+    _VAS128 = {a64.ARM64_VAS_16B, a64.ARM64_VAS_8H, a64.ARM64_VAS_4S, a64.ARM64_VAS_2D, a64.ARM64_VAS_1Q}
+
+    def _multi(self, i, ops, load: bool):
+        """`ld1 {v0.16b, v1.16b}, [x0]` / `st1 ...`: whole registers to / from consecutive memory
+        (gcc copies a 32-byte struct this way). Each element order is the memory order, so a
+        register holds those bytes as they are. Other forms (lanes, ld2 interleaving): opaque."""
+        regs = [o for o in ops if o.type == OP_REG and o.vas]
+        mem = [o for o in ops if o.type == OP_MEM]
+        if not regs or len(mem) != 1 or any(o.type == OP_REG and not o.vas for o in ops) or \
+                any(getattr(o, "vector_index", -1) not in (-1, None) for o in regs):
+            return self._opaque(i, ops) if load else self._unknown_out(i)
+        widths = {64 if o.vas in self._VAS64 else 128 if o.vas in self._VAS128 else 0 for o in regs}
+        if len(widths) != 1 or 0 in widths:
+            return self._opaque(i, ops) if load else self._unknown_out(i)
+        w = widths.pop()
+        addr, wb = self._mem_access(ops)
+        base = self.tmp(addr) if not isinstance(addr, Reg) else addr
+        for k, o in enumerate(regs):
+            at = base if not k else BinOp("+", base, Const(k * w // 8, 64), 64)
+            name = self.name(o)
+            if load:
+                v = Load(at, w)
+                r = self.full(name)
+                self.assign(r, v if w == r.bits else cast("zext", v, r.bits))
+            else:
+                r = self.full(name)
+                self.emit(Store(i.addr, at, r if w == r.bits else Cast("low", r, w)))
+        if wb is not None:
+            self.write_reg(*wb)
+
+    def _unknown_out(self, i):
+        self.out = [self.unknown(i)]
+
+    def _i_ld1(self, i, ops):
+        self._multi(i, ops, True)
+
+    def _i_st1(self, i, ops):
+        self._multi(i, ops, False)
 
     def _i_ldp(self, i, ops):
         self._pair(i, ops, True)

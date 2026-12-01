@@ -9,13 +9,13 @@ GUI는 PySide6, 명령어 디코딩은 capstone을 쓰고, 그 위에 올라가�
 목표는 솔직히 좀 거창합니다. IDA Pro + Hex-Rays만큼, 할 수 있다면 그보다 낫게 만드는 겁니다. 아직 거기까지는
 멀었지만, x86-64나 ARM 바이너리를 열어서 함수를 훑어보고, 이름을 붙이고, 의사 코드를 읽고, 디버거로
 오버플로 오프셋을 재는 정도는 지금도 충분히 됩니다. 현재 버전은
-[1.7.1](https://github.com/ljw097/relic/releases/tag/v1.7.1)입니다.
+[1.8.0](https://github.com/ljw097/relic/releases/tag/v1.8.0)입니다.
 
 ![Relic 디버거: vuln()에서 gets() 직후에 멈춘 화면. 입력한 AAAA…가 레지스터와 스택 telescope에 보인다](docs/screenshots/debugger.png)
 
 ## 설치
 
-[릴리스 페이지](https://github.com/ljw097/relic/releases/tag/v1.7.1)에서 운영체제에 맞는 실행 파일을 받아
+[릴리스 페이지](https://github.com/ljw097/relic/releases/tag/v1.8.0)에서 운영체제에 맞는 실행 파일을 받아
 실행하면 됩니다. 설치 과정은 없습니다.
 
 - **Windows**: `relic-<버전>-windows-x86_64.exe`
@@ -34,7 +34,7 @@ Python 3.10 이상이 있다면 릴리스 페이지의 wheel을 설치해도 됩
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install https://github.com/ljw097/relic/releases/download/v1.7.1/relic_re-1.7.1-py3-none-any.whl
+.venv/bin/pip install https://github.com/ljw097/relic/releases/download/v1.8.0/relic_re-1.8.0-py3-none-any.whl
 .venv/bin/relic
 ```
 
@@ -118,7 +118,7 @@ ret2win 후보를 찾아 줍니다. IDA에는 기본으로 없는 기능이라 �
 
 정확히 잰 값이 아니라 제 어림값입니다. 영역마다 "IDA가 하는 일 중에서 Relic이 비슷한 수준으로 하는 비율"로
 보시면 됩니다. 전체 값은 영역별 가중 평균이고, 가중치는 실제로 리버싱할 때 그 영역이 저한테 얼마나 중요한지로
-정했습니다. 지금은 **약 92%**입니다.
+정했습니다. 지금은 **약 93%**입니다.
 
 | 영역 (가중치) | 진행률 | 비고 |
 |---|---|---|
@@ -126,7 +126,7 @@ ret2win 후보를 찾아 줍니다. IDA에는 기본으로 없는 기능이라 �
 | 프로세서 (8) | 100% | 디컴파일: x86/x64, ARM/Thumb, AArch64, MIPS32/64, RISC-V, PowerPC 32/64. 디스어셈블만: SPARC, SystemZ, M68K, SH, TriCore, eBPF, WebAssembly |
 | 자동 분석 (14) | 100% | stripped bash 함수의 99.9%, `.eh_frame`을 지워도 99.96%를 찾습니다. brotli, Lua, zstd 벤치마크 빌드에서 F1 0.995~1.000. RTTI로 C++ 클래스 복원, 가상·간접 호출 대상 해석, computed `goto` 테이블, 코드 사이 데이터 구분. bash 분석에 약 7초 |
 | 라이브러리 식별 (8) | 100% | 테스트용 stripped 정적 바이너리에서 원래 함수의 83~94%에 이름을 붙이고, 틀린 이름은 없습니다 |
-| 타입 시스템 (10) | 95% | libc 플래그는 상수 이름으로(`PROT_READ \| PROT_WRITE`), 헤더의 `#define` 묶음은 열거형으로. 구조체를 값으로 넘기고 돌려받는 것은 x86-64 Linux와 AArch64에서 됩니다(헤더의 원형으로). 정수 필드 여러 개가 레지스터 하나에 들어가는 경우도 됩니다. 다른 ABI와, 실수 여러 개가 레지스터 하나에 들어가는 경우는 아직입니다. 디버그 정보와 비교한 매개변수 타입은 종류와 크기 기준 81%가 맞습니다(angr 72%, Ghidra 41%) |
+| 타입 시스템 (10) | 98% | libc 플래그는 상수 이름으로(`PROT_READ \| PROT_WRITE`), 헤더의 `#define` 묶음은 열거형으로. 구조체를 값으로 넘기고 돌려받는 것은 x86-64 Linux와 Windows, AArch64, 32비트 ARM(하드 플로트), RISC-V 64, PowerPC64 ELFv2, MIPS(o32와 n64, 정수 필드)에서 됩니다(헤더의 원형으로). 필드 여럿이 레지스터 하나에 들어가는 경우, float 둘이 SSE 레지스터 하나에 들어가는 경우, HFA, 레지스터와 스택에 걸친 구조체도 됩니다. 32비트 PowerPC, 빅 엔디언 PowerPC64, RV32, 소프트 플로트 ARM, MIPS의 실수는 아직입니다. 디버그 정보와 비교한 매개변수 타입은 종류와 크기 기준 81%가 맞습니다(angr 72%, Ghidra 41%) |
 | 디컴파일러 (20) | 65% | 벤치마크 함수 84개 중 81개는 결과를 다시 컴파일하면 원본과 같은 값을 계산합니다(Ghidra, angr보다 많음). goto가 처음 재기 시작했을 때의 절반이고, 남은 것은 대부분 gnulib `quotearg` 같은 큰 상태 기계에 있습니다. 변수는 소스보다 많이 남깁니다. SSE/AVX는 intrinsic으로, x87은 `long double`까지 됩니다 |
 | 대화형 UI (12) | 100% | |
 | 스크립팅·확장 (8) | 100% | |

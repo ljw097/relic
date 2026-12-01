@@ -189,6 +189,11 @@ def pointer_params(an: "Analysis", arch: ArchInfo, target: int) -> dict[int, str
                 if t and t.endswith("*"):
                     note(entry(uses.get(r)), t)
         elif isinstance(st.call.target, Const) and st.call.target.value != target:
+            # (asked only when one of this function's own parameters is handed on: asking a
+            # callee asks all of its callees in turn)
+            handed = [entry(uses.get(r)) for r in regs]
+            if not any(h is not None and (h not in out or out[h] == "void *") for h in handed):
+                continue
             callee = an.functions.get(st.call.target.value)
             if callee is not None and not callee.is_import and not fp_params(an, arch, callee.addr):
                 for k, t in pointer_params(an, arch, callee.addr).items():
@@ -269,6 +274,7 @@ _INT32 = ("int", "unsigned int", "uid_t", "gid_t", "pid_t", "mode_t", "socklen_t
 
 
 RESULT_AT = "resultat:"      # Intrinsic: an indirect result's place (its one argument), `size` bytes
+STRUCT_RET = "structret:"   # ... the place a callee returning a struct in memory writes it (aggabi), `size` bytes
 
 
 def indirect_result(an: "Analysis", arch: ArchInfo, target: int) -> int:
@@ -395,6 +401,7 @@ def _compute_livein(an: "Analysis", arch: ArchInfo, target: int, prefix: bool = 
     # Phis are followed only from such real uses (clobbered registers merge at joins).
     phis: dict[Var, Phi] = {}
     used: set[Var] = set()
+    internal: list = []             # calls of internal functions (see below)
     passed: set[str] = set()        # argument registers handed on to a call as they came in
     moved: set[str] = set()         # ... or moved into another argument register a callee takes
     # a function returning a float does not return the integer register: its `return` (which
@@ -436,21 +443,63 @@ def _compute_livein(an: "Analysis", arch: ArchInfo, target: int, prefix: bool = 
                           and v.name != r}
             elif prefix and isinstance(s.call.target, Const) and s.call.target.value != target:
                 # an internal callee: what it takes as parameters is read here too (a register
-                # moved into its argument register, or handed on as it came in)
+                # moved into its argument register, or handed on as it came in) -- worked out
+                # below, only where that can change the answer
                 callee = an.functions.get(s.call.target.value)
                 if callee is not None and not callee.is_import:
-                    keep = set(_livein_arg_regs(an, arch, callee.addr))
-                    tops += [v for r, v in s.uses if r in keep]
-                    moved |= {v.name for r, v in s.uses if r in keep and isinstance(v, Var) and v.version == 0
-                              and v.name != r}
+                    internal.append((s, callee))
         used |= {x for top in tops for x in walk(top) if isinstance(x, Var)}
-    work = [v for v in used if v in phis]
-    while work:
-        for x in walk(phis[work.pop()]):
-            if isinstance(x, Var) and x not in used:
-                used.add(x)
-                if x in phis:
-                    work.append(x)
+
+    def close(used):
+        work = [v for v in used if v in phis]
+        while work:
+            for x in walk(phis[work.pop()]):
+                if isinstance(x, Var) and x not in used:
+                    used.add(x)
+                    if x in phis:
+                        work.append(x)
+    close(used)
+    if internal:
+        # a callee's parameters matter here only for an argument register this function hands it
+        # that is not known to be read already (a wrapper passing its own on): asking a callee is
+        # asking all of its callees in turn, so the others are not asked
+        argset = set(int_arg_regs(arch))
+        live0 = {v.name for v in used if v.version == 0}
+        real0 = _real_reads(ssa, argset)
+        memo: dict = {}
+
+        def entry_regs(e) -> set[str]:
+            out: set[str] = set()
+            todo, seen = [e], set()
+            while todo:
+                for x in walk(todo.pop()):
+                    if not isinstance(x, Var) or x in seen:
+                        continue
+                    seen.add(x)
+                    if x.version == 0 and x.name in argset:
+                        out.add(x.name)
+                    elif x in phis:
+                        todo.append(phis[x])
+            return out
+        for s, callee in internal:
+            vals = [(r, v) for r, v in s.uses if r in argset]
+            need = False
+            for r, v in vals:
+                k = id(v)
+                if k not in memo:
+                    memo[k] = entry_regs(v)
+                if memo[k] - live0 or isinstance(v, Var) and v.version == 0 and v.name != r and \
+                        v.name in argset and v.name not in real0:
+                    need = True
+                    break
+            if not need:
+                continue
+            keep = set(_livein_arg_regs(an, arch, callee.addr))
+            tops = [v for r, v in s.uses if r in keep]
+            moved |= {v.name for r, v in s.uses if r in keep and isinstance(v, Var) and v.version == 0
+                      and v.name != r}
+            used |= {x for top in tops for x in walk(top) if isinstance(x, Var)}
+        close(used)
     livein = {v.name for v in used if v.version == 0}
     if not prefix:
         return livein & set(int_arg_regs(arch))
@@ -1179,7 +1228,8 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
     if stack:
         from .stack import Frame, _build_spoff
         frame = Frame(arch, _build_spoff(fn, arch))
-        vals = list(_stack_values(b, k, s, frame, arch, stack, set(), [8] * len(stack)))   # (consumed below)
+        words = [arch.bits // 8] * len(stack)
+        vals = list(_stack_values(b, k, s, frame, arch, stack, set(), words))   # (consumed below)
         got = dict(zip(stack, vals))
 
     def value(loc, bits: int, fl: bool):
@@ -1194,14 +1244,18 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
     if p.ret_memory:
         if p.ret_ptr not in uses:
             return False
-        args.append(uses[p.ret_ptr])
+        from .aggabi import struct_of
+        rst = struct_of(an, p.ret)
+        ptr = uses[p.ret_ptr]
+        args.append(Intrinsic(f"{STRUCT_RET}{rst.size}", (ptr,), ptr.bits) if rst is not None else ptr)
     for prm in p.params:
-        if prm.ref is not None:             # by reference (AArch64): the struct the pointer points to
-            if prm.ref not in uses:
+        if prm.ref is not None:             # by reference (AArch64, Win64): the struct the pointer points to
+            ptr = got.get(prm.ref) if isinstance(prm.ref, int) else uses.get(prm.ref)
+            if ptr is None:
                 return False
             from .aggabi import struct_of
             st = struct_of(an, prm.ctype)
-            args.append(Intrinsic(STRUCT_COPY + an.resolve_type(prm.ctype).strip()[7:].strip(), (uses[prm.ref],),
+            args.append(Intrinsic(STRUCT_COPY + an.resolve_type(prm.ctype).strip()[7:].strip(), (ptr,),
                                   st.size * 8 if st is not None else 64))
             continue
         if prm.is_struct and isinstance(prm.pieces[0].loc, int):
@@ -1231,7 +1285,15 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             args.append(Intrinsic(STRUCT + an.resolve_type(prm.ctype).strip()[7:].strip(), tuple(parts),
                                   sum(x.bits for x in prm.pieces)))
             continue
-        fl = isinstance(prm.loc, str) and prm.loc.startswith("xmm")
+        from .fpabi import is_fp_reg
+        fl = isinstance(prm.loc, str) and is_fp_reg(prm.loc)
+        if prm.lane:                        # (ARM VFP s3: the high half of d1)
+            v = uses.get(prm.loc)
+            if v is None:
+                return False
+            fargs.append((len(args), 32))
+            args.append(Extract(v, prm.lane, 32))
+            continue
         v = value(prm.loc, 32 if an.resolve_type(prm.ctype).strip() == "float" else 64, fl)
         if v is None:
             return False
@@ -1239,7 +1301,8 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             fargs.append((len(args), v.bits))
         args.append(v)
     if got and not any(isinstance(a, Intrinsic) and a.name.startswith(STRUCT_COPY) for a in args):
-        list(_stack_values(b, k, s, frame, arch, sorted(got), consumed, [8] * len(got)))  # (stores: arguments)
+        words = [arch.bits // 8] * len(got)
+        list(_stack_values(b, k, s, frame, arch, sorted(got), consumed, words))  # (stores: arguments)
     s.call = Call(s.call.target, tuple(args), s.call.bits, tuple(fargs))
     s.struct_result = bool(p.ret_pieces) or p.ret_memory      # (the C writer shows it as one: see emit)
     regs = [loc for loc in p.locs() if isinstance(loc, str)]

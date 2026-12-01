@@ -157,7 +157,7 @@ def test_classify():
         [("INTEGER", 0), ("SSE", 8)]
     assert classify(_Struct("big", 24, 8, [(0, 8, "long", "a"), (8, 8, "long", "b"), (16, 8, "long", "c")])) is None
     ff = _Struct("ff", 8, 4, [(0, 4, "float", "u"), (4, 4, "float", "v")])
-    assert classify(ff) is None and packed(ff)
+    assert classify(ff) == [("SSE", 0)] and packed(ff)     # (two floats: the lanes of xmm0)
     # two ints in one register: passed as that register's bits, shown as the struct
     assert not packed(_Struct("pair", 8, 4, [(0, 4, "", "a"), (4, 4, "", "b")]))
 
@@ -204,22 +204,52 @@ def test_a_register_read_back_a_byte_at_a_time_is_one_variable(tmp_path):
     assert subprocess.run([str(tmp_path / "re"), "x", "y"], capture_output=True, text=True).stdout == want
 
 
-def test_other_abis_get_no_misplaced_types(tmp_path):
-    """Win64 (MinGW): structs by value are not shown there yet, and the prototype must not type
-    the registers by position either -- `make`'s first register is its hidden result pointer,
-    not `long n`."""
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed", "structval_floats"])
+def test_win64_recompiles(prog, opt, tmp_path):
+    """Microsoft x64 (MinGW): a struct of 1, 2, 4 or 8 bytes in one integer register, any other
+    by reference to the caller's copy (in a register or, fifth and on, on the stack), a result
+    of any other size through the pointer in rcx. Windows' `long` is 32 bits, so the program is
+    built with `long long` where it says `long`; the pseudocode, built for Linux, prints what the
+    program built for Linux prints (the output does not depend on the ABI; wine is not needed)."""
     cc = shutil.which("x86_64-w64-mingw32-gcc")
-    if cc is None:
+    if cc is None or shutil.which("gcc") is None:
         pytest.skip("needs x86_64-w64-mingw32-gcc")
-    exe = str(tmp_path / "sv.exe")
-    subprocess.run([cc, "-O1", "-o", exe, SRC], check=True)
+    funcs = _PROGRAMS[prog]
+    src, hdr = (os.path.join(HERE, "src", f"{prog}.{x}") for x in ("c", "h"))
+
+    def ll(t):
+        return re.sub(r"\blong\b", "long long", t).replace("%ld", "%lld")
+    with open(hdr) as fp:
+        header = ll(fp.read())
+    (tmp_path / os.path.basename(hdr)).write_text(header)
+    with open(src) as fp:
+        (tmp_path / "w.c").write_text(ll(fp.read()))
+    exe = str(tmp_path / "w.exe")
+    subprocess.run([cc, "-D__USE_MINGW_ANSI_STDIO=0", f"-{opt}", "-fno-inline", "-fno-tree-vectorize", "-o", exe,
+                    str(tmp_path / "w.c")], check=True, capture_output=True)
+    native = str(tmp_path / "native")
+    subprocess.run(["gcc", f"-{opt}", "-fno-inline", "-o", native, src, "-lm"], check=True, capture_output=True)
     an = analyze(exe)
-    with open(HDR) as fp:
-        an.import_header(fp.read())
-    code = decompile(an, an.function_by_name("make")).text
-    sig = next(ln for ln in code.splitlines() if "make(" in ln)
-    assert "long a1" not in sig and "struct big" not in sig, code
-    assert "no struct" not in decompile(an, an.function_by_name("add")).text
+    an.import_header(header)
+    code = {f: decompile(an, an.function_by_name(f)).text for f in funcs}
+    if prog == "structval":
+        sig = {f: next(ln for ln in code[f].splitlines() if f + "(" in ln) for f in ("make", "late", "add")}
+        assert sig["make"] == "struct big make(long long a1)", code["make"]
+        assert sig["add"] == "struct pt add(struct pt a1, struct pt a2)"
+        assert sig["late"].endswith("struct q a6, struct q a7)"), code["late"]
+        assert "return *result;" in code["make"] and "__main" not in code["main"]
+    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in funcs]
+    re_c = tmp_path / "re.c"
+    re_c.write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
+                    + header + "\n" + "\n".join(body))
+    out = str(tmp_path / "re")
+    r = subprocess.run(["gcc", "-w", "-o", out, str(re_c), "-lm"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + re_c.read_text()
+    for args in ([], ["x"], ["x", "y", "z", "w"]):
+        want = subprocess.run([native, *args], capture_output=True, text=True).stdout
+        got = subprocess.run([out, *args], capture_output=True, text=True).stdout
+        assert got == want and want, re_c.read_text()
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
@@ -317,3 +347,158 @@ def test_cross_aarch64_result_pointer_without_a_header(opt, tmp_path):
     for args in ([], ["x", "y"]):
         want = subprocess.run([*run, exe, *args], capture_output=True, text=True).stdout
         assert subprocess.run([*run, out, *args], capture_output=True, text=True).stdout == want and want
+
+
+_PROGRAMS = {
+    "structval": ["add", "norm", "scale", "make", "total", "late", "build", "fill", "main"],
+    "structval2": ["v2add", "v2dot", "v3cross", "v3scale", "span_from", "span_skip", "span_count", "parse",
+                   "rgba_sum", "main"],
+    "structval_packed": ["swap", "tsum", "first", "mk", "main"],
+    "structval_floats": ["addf", "dotf", "scl", "lenz", "mkfi", "usefi", "main"],
+}
+_O32 = ["swap", "tsum", "mk", "late", "grow", "main"]
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2", "O3"])
+def test_floats_sharing_a_register(opt, tmp_path):
+    """x86-64: `struct { float x, y; }` travels in the low 64 bits of one xmm register; gcc takes
+    it apart and builds it with `movq` + shifts, `shufps`, `unpcklps`, packed `mulps`, or a spill
+    and two `movss`. The fields read as `a1.y` and the struct is built as `(struct v2f){ ... }`;
+    a float next to an int in one integer register reads as its field too. The pseudocode,
+    compiled again, prints what the program prints."""
+    if shutil.which("gcc") is None:
+        pytest.skip("no gcc")
+    code = _cross_roundtrip("gcc", [], opt, "structval_floats", tmp_path)
+    assert code["addf"].splitlines()[0] == "struct v2f addf(struct v2f a1, struct v2f a2)"
+    if opt != "O0":
+        assert "a1.y * a2.y" in code["addf"] and "a1.y * a2.y" in code["dotf"], code
+        assert "a1.f" in code["usefi"] and "r1.y" in code["main"], code
+
+
+def _cross_roundtrip(cc: str, run: list[str], opt: str, prog: str, tmp_path, flags=(), libs=("-lm",)):
+    """Build `tests/src/<prog>.c` with `cc`, decompile its functions with the header's prototypes,
+    build the pseudocode again and run both (under `run`): the pseudocode of every function."""
+    src, hdr = (os.path.join(HERE, "src", f"{prog}.{x}") for x in ("c", "h"))
+    exe = str(tmp_path / "p")
+    subprocess.run([cc, f"-{opt}", "-fno-inline", "-fno-tree-vectorize", *flags, "-o", exe, src, *libs],
+                   check=True, capture_output=True)
+    an = analyze(exe)
+    with open(hdr) as fp:
+        header = fp.read()
+    an.import_header(header)
+    funcs = _PROGRAMS.get(prog) or _O32
+    code = {f: decompile(an, an.function_by_name(f)).text for f in funcs}
+    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in funcs]
+    re_c = tmp_path / "re.c"
+    re_c.write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
+                    "extern int __printf_chk(int, const char *, ...);\n" + header + "\n" + "\n".join(body))
+    out = str(tmp_path / "re")
+    r = subprocess.run([cc, "-w", *flags, "-o", out, str(re_c), *libs], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr + re_c.read_text()
+    for args in ([], ["x"], ["x", "y", "z", "w"]):
+        want = subprocess.run([*run, exe, *args], capture_output=True, text=True).stdout
+        got = subprocess.run([*run, out, *args], capture_output=True, text=True).stdout
+        assert got == want and want, re_c.read_text()
+    return code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_riscv64_recompiles(prog, opt, tmp_path):
+    """RISC-V LP64D: a struct of one or two floating-point fields in fa registers (one of each
+    kind: `struct mix` in a0 and fa0), others up to 16 bytes in a registers (fields sharing one
+    read as its bits), bigger ones by reference, a big result through a0, a struct split between
+    a7 and the stack -- the pseudocode, built again and run under qemu, prints what the program
+    prints."""
+    cc, qemu = shutil.which("riscv64-linux-gnu-gcc"), shutil.which("qemu-riscv64")
+    if cc is None or qemu is None or not os.path.isdir("/usr/riscv64-linux-gnu"):
+        pytest.skip("needs riscv64-linux-gnu-gcc and qemu-riscv64")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/riscv64-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        sig = {f: next(ln for ln in code[f].splitlines() if f + "(" in ln) for f in ("add", "scale", "late", "build")}
+        assert sig["add"] == "struct pt add(struct pt a1, struct pt a2)"
+        assert sig["scale"] == "double scale(struct mix a1, int a2)"
+        assert sig["late"] == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+        assert sig["build"] == "struct wide build(struct q a1, struct dq a2)"
+        assert "no struct" not in code["add"] and "a1.tag" in code["scale"]
+    if prog == "structval_packed" and opt != "O0":
+        assert "a1.b" in code["swap"] and "a1.y" in code["tsum"], code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_aarch64_programs_recompile(prog, opt, tmp_path):
+    """AAPCS64 with every program: a struct that no longer fits in the core registers goes on the
+    stack whole (`late`'s second `struct q`), an HFA of floats in s registers, floats in core
+    registers (gcc packs them with `bfi`, takes them apart with `ushr`), fixed-point conversions,
+    a 32-byte copy with `ld1` / `st1`."""
+    cc, qemu = shutil.which("aarch64-linux-gnu-gcc"), shutil.which("qemu-aarch64")
+    if cc is None or qemu is None or not os.path.isdir("/usr/aarch64-linux-gnu"):
+        pytest.skip("needs aarch64-linux-gnu-gcc and qemu-aarch64")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/aarch64-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        late = next(ln for ln in code["late"].splitlines() if "late(" in ln)
+        assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+    if prog == "structval_floats" and opt != "O0":
+        assert "a1.x * a2" in code["scl"] and "a1.f" in code["usefi"], code
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS))
+def test_cross_arm_hardfloat_recompiles(prog, opt, tmp_path):
+    """AAPCS-VFP (32-bit ARM, armhf): structs in 4-byte words from r0 on and past r3 on the stack
+    (one may straddle both), an 8-byte field in an even register pair, HFAs in s / d registers
+    with back-filling (a float argument after a three-float HFA is s3, d1's high half), a
+    result of more than 4 bytes through r0 -- built again and run under qemu."""
+    cc, qemu = shutil.which("arm-linux-gnueabihf-gcc"), shutil.which("qemu-arm")
+    if cc is None or qemu is None or not os.path.isdir("/usr/arm-linux-gnueabihf"):
+        pytest.skip("needs arm-linux-gnueabihf-gcc and qemu-arm")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/arm-linux-gnueabihf"], opt, prog, tmp_path)
+    if prog == "structval":
+        sig = next(ln for ln in code["scale"].splitlines() if "scale(" in ln)
+        assert sig == "double scale(struct mix a1, int a2)" and "a1.tag" in code["scale"], code["scale"]
+    if prog == "structval_floats":
+        assert next(ln for ln in code["scl"].splitlines() if "scl(" in ln) == "struct v3f scl(struct v3f a1, float a2)"
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed"])
+def test_cross_ppc64le_recompiles(prog, opt, tmp_path):
+    """PowerPC64 ELFv2 (little-endian): structs in doubleword positions, r3-r10 then the
+    parameter save area (late's second struct q on the stack), an HFA of doubles in FPRs that
+    still uses up its positions, a result of up to 16 bytes in r3 / r4, a bigger one through r3
+    (written at an address inside another local: one object); gcc's -O0 copies through VSX
+    `lxv` / `mfvsrld`. Floats packed in HFAs are not shown as structs on PowerPC yet."""
+    cc, qemu = shutil.which("powerpc64le-linux-gnu-gcc"), shutil.which("qemu-ppc64le")
+    if cc is None or qemu is None or not os.path.isdir("/usr/powerpc64le-linux-gnu"):
+        pytest.skip("needs powerpc64le-linux-gnu-gcc and qemu-ppc64le")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/powerpc64le-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        late = next(ln for ln in code["late"].splitlines() if "late(" in ln)
+        assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+        assert "a1.tag" in code["scale"] and "return *result;" in code["make"]
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+def test_cross_mips64el_integer_structs(opt, tmp_path):
+    """MIPS n64 (little-endian), integer structs: doubleword positions from a0, a result of up to
+    16 bytes in v0 / v1 (gcc builds it with `dins`). Floating point is not modelled on MIPS."""
+    cc, qemu = shutil.which("mips64el-linux-gnuabi64-gcc"), shutil.which("qemu-mips64el")
+    if cc is None or qemu is None or not os.path.isdir("/usr/mips64el-linux-gnuabi64"):
+        pytest.skip("needs mips64el-linux-gnuabi64-gcc and qemu-mips64el")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/mips64el-linux-gnuabi64"], opt, "structval_packed", tmp_path)
+    assert code["swap"].splitlines()[0] == "struct pair swap(struct pair a1)"
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+def test_cross_mips_o32_integer_structs(opt, tmp_path):
+    """MIPS o32 (big-endian), structs of int fields: 4-byte words in a0-a3 and then on the stack
+    past the 16-byte home area (late's struct tri straddles both), every struct result through
+    a pointer in a0."""
+    cc, qemu = shutil.which("mips-linux-gnu-gcc"), shutil.which("qemu-mips")
+    if cc is None or qemu is None or not os.path.isdir("/usr/mips-linux-gnu"):
+        pytest.skip("needs mips-linux-gnu-gcc and qemu-mips")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/mips-linux-gnu"], opt, "structval_o32", tmp_path)
+    assert next(ln for ln in code["late"].splitlines() if "late(" in ln) == \
+        "int late(int a1, int a2, int a3, struct pair a4, struct tri a5)"
+    assert next(ln for ln in code["grow"].splitlines() if "grow(" in ln) == "struct big grow(struct big a1, int a2)"
