@@ -323,10 +323,27 @@ class Disassembler:
             self._classify_generic(c, i)
         return i
 
+    FULL_RUN = 32   # instructions given capstone's operand detail per call (see _full)
+
     def _full(self, i: Insn):
+        """Capstone's detailed decode of an instruction first decoded lightly (x86): the ones
+        after it too, in the same call (each capstone call costs far more than an instruction),
+        handed to the cached instructions they are -- an instruction decodes the same however
+        it is reached, and the rest of its function is lifted next."""
         with self._lock:
             md = self.md_thumb if i.thumb else self.md
-            return next(md.disasm(i.raw, i.addr, 1), None)
+            if i.thumb or self.custom is not None or self.arch not in ("x86", "x64"):
+                return next(md.disasm(i.raw, i.addr, 1), None)
+            code = self.bin.read(i.addr, 16 * self.FULL_RUN) or i.raw
+            mine = None
+            for c in md.disasm(code, i.addr, self.FULL_RUN):
+                if c.address == i.addr:
+                    mine = c if c.size == i.size else None
+                    continue
+                j = self._cache.get(c.address)
+                if j is not None and j._cs is None and j.size == c.size and j.mnemonic == c.mnemonic:
+                    j._cs = c
+            return mine if mine is not None else next(md.disasm(i.raw, i.addr, 1), None)
 
     def _classify_x86(self, i: Insn):
         m = i.mnemonic
