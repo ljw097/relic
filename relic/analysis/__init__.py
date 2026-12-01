@@ -29,6 +29,8 @@ class Analysis:
     # default for `auto_names`; RELIC_AUTO_NAMES=0 turns it off (the test suite does: its
     # expectations are written in the generated names)
     AUTO_NAMES = os.environ.get("RELIC_AUTO_NAMES", "1") != "0"
+    # default for `goto_elim` (readable / all / keep): RELIC_GOTOS
+    GOTO_ELIM = os.environ.get("RELIC_GOTOS", "readable")
 
     def __init__(self, binary: Binary):
         self.bin = binary
@@ -93,6 +95,9 @@ class Analysis:
         # readable names the analysis suggests: variables by what the code does with them
         # (decompiler/varnames.py), functions without a symbol (analysis/autoname.py)
         self.auto_names = Analysis.AUTO_NAMES
+        # gotos the structurer leaves, turned into flags (decompiler/gotoelim.py): "readable"
+        # where that does not nest the code much deeper, "all", or "keep" them
+        self.goto_elim = Analysis.GOTO_ELIM
 
     # ------------------------------------------------------------------ run
     def run(self, load_project: bool = True) -> "Analysis":

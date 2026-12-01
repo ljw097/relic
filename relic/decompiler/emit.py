@@ -25,7 +25,7 @@ from .ir import (Assign, BinOp, CallStmt, Cast, Const, Effect, Expr, Extract, In
 from .fp import FARITH, FCMP, FP_INTRINSICS
 from .fpconst import float_operands, is_float_expr
 from .sigs import base_name
-from .structure import Block, If, Jump1, Loop, Ret, Seq, Switch, _last, _negate, case_labels
+from .structure import Block, If, Jump1, Loop, Ret, Seq, SetFlag, Switch, _last, _negate, case_labels
 from .vartypes import CType, infer_types, int_type, library_types, parse_ctype
 
 if TYPE_CHECKING:
@@ -2434,6 +2434,8 @@ class CWriter:
             self.emit(text, n.stmt.addr, depth)
         elif isinstance(n, Jump1):
             self.emit(f"goto loc_{n.addr:x};" if n.kind == "goto" else f"{n.kind};", None, depth)
+        elif isinstance(n, SetFlag):
+            self.emit(f"{n.name} = {self.expr(n.value)};", None, depth)
         elif isinstance(n, If):
             addr = self._term_addr(n.addr)
             cond, then, els = n.cond, n.then, n.els
@@ -2589,6 +2591,8 @@ class CWriter:
     def declarations(self, depth: int):
         for note in self.notes:
             self.emit(note, None, depth)
+        for name in getattr(self.p, "flags", ()):     # goto elimination's flags
+            self.emit(f"int {name} = 0;", None, depth)
         for base, (bits, n) in sorted(self.const_tables().items()):
             vals = [self.an.bin.read_int(base + k * bits // 8, bits // 8, signed=True) for k in range(n)]
             if None in vals:

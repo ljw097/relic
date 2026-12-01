@@ -51,18 +51,27 @@ def _run_cfg(fn, seed):
     return trace
 
 
-def _c_function(k: int, fn) -> str:
+def _c_function(k: int, fn, eliminate: bool = False) -> str:
     tables = _tables(fn)
     st = Structurer(fn)
     tree = switchify(st.run(), frozenset(st.gotos))
+    gotos, flags = st.gotos, []
+    if eliminate:
+        from relic.decompiler.gotoelim import eliminate_gotos
+        tree, gotos, flags = eliminate_gotos(tree, st.gotos, None)
     w = object.__new__(CWriter)
-    w.p = SimpleNamespace(gotos=st.gotos, fn=fn)
+    w.p = SimpleNamespace(gotos=gotos, fn=fn, flags=flags)
     lines: list[str] = []
     w.emit = lambda text, addr, depth: lines.append("    " * (depth + 1) + text)
     w.stmt = lambda s: f"T(0x{s.addr:x});"
     w._term_addr = lambda a: a
 
     def expr(e, prec=0):
+        from relic.decompiler.ir import Ite
+        if isinstance(e, Var) and e.name in flags:
+            return e.name
+        if isinstance(e, Ite):
+            return f"({expr(e.cond)} ? {expr(e.a)} : {expr(e.b)})"
         if isinstance(e, Var) and e.name[0] == "c":
             return f"C(0x{e.name[1:]})"
         if isinstance(e, Var) and e.name[0] == "s":
@@ -77,7 +86,8 @@ def _c_function(k: int, fn) -> str:
         raise AssertionError(f"condition {e}")
     w.expr = expr
     w.node(tree, 0)
-    return f"static void f{k}(void)\n{{\n" + "\n".join(lines) + "\n}\n"
+    decls = "".join(f"    int {f} = 0;\n" for f in flags)
+    return f"static void f{k}(void)\n{{\n" + decls + "\n".join(lines) + "\n}\n"
 
 
 _PRELUDE = r"""
@@ -112,13 +122,14 @@ static void run(void (*f)(void), int k, unsigned s)
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="needs gcc")
-def test_emitted_c_runs_like_the_cfg(tmp_path):
+@pytest.mark.parametrize("eliminate", [False, True])
+def test_emitted_c_runs_like_the_cfg(tmp_path, eliminate):
     fns = []
     for seed in range(250):
         rnd = random.Random(1000 + seed)
         edges = _random_cfg(rnd, rnd.randint(3, 14), switches=seed % 2 == 1)
         fns.append(_cfg(edges, min(edges)))
-    src = _PRELUDE + "".join(_c_function(k, fn) for k, fn in enumerate(fns))
+    src = _PRELUDE + "".join(_c_function(k, fn, eliminate) for k, fn in enumerate(fns))
     src += "int main(void)\n{\n" + "".join(
         f"    for (unsigned s = 0; s < {SEEDS}; s++) run(f{k}, {k}, s);\n" for k in range(len(fns))) + \
         "    return 0;\n}\n"
@@ -139,5 +150,5 @@ def test_emitted_c_runs_like_the_cfg(tmp_path):
         edges = {hex(a): [hex(x) for x in b.succs] for a, b in fn.blocks.items()}
         pytest.fail(f"{len(bad)} runs differ; first: f{k} seed {s}\n{edges}\n"
                     f"C:   {[hex(x) for x in got[k, s]]}\nCFG: {[hex(x) for x in _run_cfg(fn, s)]}\n"
-                    + _c_function(k, fn))
+                    + _c_function(k, fn, eliminate))
     assert os.path.exists(exe)

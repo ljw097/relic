@@ -146,7 +146,7 @@ def _compile_tree(tree):
     """A structured tree as jump code: ("visit", block), ("test", cond, else_index),
     ("jmp", index or ("label", block)), ("ret",). Labels: every non-copy block and loop header
     (where a `goto` lands, as the renderer prints them)."""
-    from relic.decompiler.structure import If, Jump1, Loop, Ret, Switch
+    from relic.decompiler.structure import If, Jump1, Loop, Ret, SetFlag, Switch
     code, labels = [], {}
 
     def emit(node, brk, cont):
@@ -209,6 +209,8 @@ def _compile_tree(tree):
                 code.append(("jmp", cont))
         elif isinstance(node, Ret):
             code.append(("ret", node.stmt.addr))
+        elif isinstance(node, SetFlag):
+            code.append(("set", node.name, node.value))
         elif isinstance(node, Switch):
             k = len(code)
             code.append(None)
@@ -236,14 +238,22 @@ def _run_tree(tree, oracle, limit=60, tables=None):
     trace, seen, val = [], {}, {}
     tables = tables or {}
 
+    flags: dict[str, int] = {}
+
     def ev(c):
+        from relic.decompiler.ir import Ite
+        if isinstance(c, Var) and not c.name[1:2].isdigit() and c.name[:1] not in "cs" or \
+                isinstance(c, Var) and "_" in c.name:
+            return flags.get(c.name, 0)         # a goto-elimination flag
+        if isinstance(c, Ite):
+            return ev(c.a) if ev(c.cond) else ev(c.b)
         if isinstance(c, Var):
             a = int(c.name[1:], 16)
             if a not in val:                # (an empty block the tree dropped: its test alone)
                 val[a] = oracle(a, seen.get(a, 0) + 1)
             return _choice(a, val[a], tables)
         if isinstance(c, Const):
-            return bool(c.value)
+            return bool(c.value) if c.bits == 1 else c.value
         if isinstance(c, UnOp) and c.op == "!":
             return not ev(c.a)
         if isinstance(c, BinOp) and c.op in ("&&", "||"):
@@ -268,6 +278,8 @@ def _run_tree(tree, oracle, limit=60, tables=None):
             pc = op[2].get(ev(op[1]), op[3])
         elif op[0] == "jmp":
             pc = labels[op[1][1]] if isinstance(op[1], tuple) else op[1]
+        elif op[0] == "set":
+            flags[op[1]] = int(ev(op[2]))
         elif op[0] == "ret":
             if not trace or trace[-1] != op[1]:
                 trace.append(op[1])          # a return-only block, emitted as its `return` alone
@@ -457,3 +469,28 @@ def test_goto_from_else_if_into_the_then_branch_merges_the_conditions():
     for oracle in _oracles():
         cfg = [a for a in _run_cfg(fn, oracle) if a != 0x120]
         assert _run_tree(tree, oracle, tables=_tables(fn)) == cfg
+
+
+@pytest.mark.parametrize("budget", [None, 6, 0])
+def test_goto_elimination_runs_like_the_cfg(budget):
+    """Goto elimination (decompiler/gotoelim.py) on random graphs: the flags, loops and moved
+    tests run the same blocks in the same order as the CFG; with no nesting budget no goto is
+    left."""
+    import random
+
+    from relic.decompiler.chains import switchify
+    from relic.decompiler.gotoelim import eliminate_gotos
+    removed = 0
+    for seed in range(600):
+        rnd = random.Random(seed)
+        edges = _random_cfg(rnd, rnd.randint(3, 30), switches=seed % 2 == 1)
+        fn = _cfg(edges, min(edges))
+        st = Structurer(fn)
+        tree = switchify(st.run(), frozenset(st.gotos))
+        tree, left, _flags = eliminate_gotos(tree, st.gotos, budget)
+        removed += len(st.gotos) - len(left)
+        if budget is None:
+            assert not left, (seed, edges)
+        for oracle in _oracles(8):
+            assert _run_tree(tree, oracle, tables=_tables(fn)) == _run_cfg(fn, oracle), (seed, edges)
+    assert removed > 100 or budget == 0
