@@ -30,10 +30,13 @@ tar의 `main`은 20초 동안 158개 함수를 준비합니다.
 ## P1 — 디컴파일러 출력
 
 - [ ] **goto 줄이기.** 처음 잰 기준선은 true 153, cat 375, gzip 911, grep 1861이었고, 1.0.0 기준으로 true 148,
-  cat 195, gzip 364, grep 1091입니다. 남은 것은 대부분 큰 상태 기계 함수(gnulib `quotearg`, gzip의
-  deflate/inflate)에 몰려 있습니다. 지금 방식(패턴 매칭 + 복제)으로는 한계가 보여서 조건 기반 구조화(DREAM
-  계열)를 검토하려고 합니다. 구조화를 건드리는 변경은 무작위 CFG 테스트
-  (`test_random_cfgs_run_like_the_cfg`, `test_emitted_c_runs_like_the_cfg`)를 반드시 통과해야 합니다.
+  cat 195, gzip 364, grep 1091입니다. 1.9에서 구조화가 남긴 goto를 플래그 변수로 옮기는 Erosa–Hendren 방식
+  제거(`decompiler/gotoelim.py`)를 넣었습니다. 기본값은 함수가 원래보다 6단계 넘게 깊어지지 않는 만큼만 없애서
+  cat 163, gzip 228, grep 645이고, `--gotos all`이면 0입니다. 다만 큰 상태 기계(gnulib `quotearg`)는 뒤로 가는
+  goto마다 `do ... while`이 하나씩 겹쳐 20단계 넘게 깊어집니다. 남은 goto를 줄이려면 같은 영역으로 돌아가는 goto들을
+  루프 하나와 상태 변수로 묶거나(디스패처), 조건 기반 구조화(DREAM 계열)로 처음부터 덜 남겨야 합니다. 구조화를
+  건드리는 변경은 무작위 CFG 테스트(`test_random_cfgs_run_like_the_cfg`, `test_emitted_c_runs_like_the_cfg`,
+  `test_goto_elimination_runs_like_the_cfg`)를 반드시 통과해야 합니다.
 - [ ] **구조체 값 전달, 남은 것.** x86-64(System V, Win64), AArch64, 32비트 ARM(하드 플로트), RISC-V 64,
   PowerPC64 ELFv2(리틀 엔디언), MIPS o32·n64(정수 필드)는 됩니다(`decompiler/aggabi.py`). float 둘이 SSE 레지스터
   하나에 들어가는 구조체는 C 작성기가 32비트 lane을 따라가서 읽습니다(`emit.lane_of`). 남은 것은 32비트 PowerPC,

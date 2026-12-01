@@ -241,6 +241,16 @@ x86-64 하나로 다음 순서대로 만들었다. 단계마다 IR 인터프리�
   출구가 같은 루프의 follow 합치기, 짧은 return 복제, 바로 다음으로 가는 goto 지우기를 했다. `else if (c2) goto L`이
   then 가지 한가운데로 들어가는 꼴은 `if (c1 || c2) { if (c1) ...; L... }`로 바꿨다. 벤치마크(true, cat, gzip,
   grep) 합계가 3300개에서 1798개가 됐다. 복제 예산을 키워 보기도 했지만 줄 수만 늘고 goto는 줄지 않았다.
+- **플래그로 goto 없애기(1.9).** 구조화가 끝난 트리에서 Erosa–Hendren 변환을 한다. goto를 바깥으로 옮길 때는
+  `goto_L = c; if (!goto_L) { 나머지 }`(루프·switch 안이면 `if (goto_L) break;`) 뒤에 `if (goto_L) goto L`을 두고,
+  label이 든 문장 안으로 옮길 때는 그 조건을 `goto_L || c`로(switch는 인덱스를 label의 case로) 바꾼다. label이 앞에
+  있으면 거기서부터 `do { ... } while (goto_L)`로 감싸는데, 감싼 범위 안에서 바깥 루프를 향하던 `break`/`continue`는
+  자기 플래그로 빠져나간 뒤 다시 한다. goto와 label이 형제가 되면 `if (!c) {...}`나 `do {...} while (c)`가 된다.
+  플래그는 label 바로 앞에서 0이 된다. 값을 아는 플래그는 접고, `break`/`return` 뒤의 코드는 지운다. 무작위 CFG를
+  트리 인터프리터로도, gcc로 컴파일한 C로도 원래 CFG와 같은 순서로 블록을 지나는지 본다. 남은 goto 대부분이 다른
+  if·루프 중간으로 뛰어드는 것이라(gzip 362개 중 약 280개) 형제끼리만 바꾸는 방법은 거의 효과가 없었다. 전부 없애면
+  큰 상태 기계가 너무 깊어져서, 기본값은 함수가 6단계 넘게 깊어지기 전까지만 없앤다: cat 195 → 163, gzip
+  362 → 228, grep 1087 → 645(줄 수는 8~11% 늘어남). `--gotos all`(View ▸ Remove every goto)이면 0이다.
 
 ### 호출과 인자
 
