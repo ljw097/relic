@@ -140,7 +140,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2", "mips-n64")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2", "mips-n64", "mips-o32")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -572,6 +572,38 @@ def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
     return out
 
 
+def _plan_o32(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """MIPS o32, structs of 4-byte integer fields: arguments in 4-byte words, a0-a3 then the
+    stack past the callee's 16-byte home area; every struct result through a pointer in a0.
+    Floats (not modelled on MIPS) and fields of other sizes (a register's bytes are the other way
+    round on a big-endian target) keep the usual parameters."""
+    for st in [*structs, rst]:
+        if st is not None and any(b != 4 or ct in _FLOATS for _, b, ct, _ in st.fields):
+            return None
+    if any(an.resolve_type(t).strip() in (*_FLOATS, "long double", "long long", "unsigned long long",
+                                          "int64_t", "uint64_t") for t in [*params, ret]):
+        return None
+    words = ["a0", "a1", "a2", "a3"]
+    stack = 0
+    out = Plan([], ret, ret_ptr="a0")
+    if rst is not None:
+        out.ret_memory = True
+        words.pop(0)
+
+    def nxt():
+        nonlocal stack
+        if words:
+            return words.pop(0)
+        stack += 4
+        return stack - 4
+    for t, st in zip(params, structs):
+        if st is None:
+            out.params.append(Param(t, loc=nxt()))
+            continue
+        out.params.append(Param(t, [Piece(nxt(), o, name, 32, False, ct) for o, b, ct, name in st.fields]))
+    return out
+
+
 def _plan_n64(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
     """MIPS n64 (little-endian), integer structs: every argument takes the next doubleword
     position, a0-a7 then the stack; a struct result of up to 16 bytes comes back in v0 / v1, a
@@ -627,6 +659,8 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_win64(an, params, ret, structs, rst)
     if arch.name.startswith("arm-aapcs"):
         return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
+    if arch.name == "mips-o32":
+        return _plan_o32(an, params, ret, structs, rst)
     if arch.name == "mips-n64":
         if an.bin.endian != "little":
             return None

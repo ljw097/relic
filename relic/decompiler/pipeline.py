@@ -125,7 +125,7 @@ def _agg_vars(arch: ArchInfo, frame: Frame, agg) -> dict:
     from .fpabi import stack_arg_base
     # (the callee's view: past the return address, and Win64's home space for rcx..r9; PowerPC's
     # parameter save area is in param_base already)
-    first = param_base(arch) + (stack_arg_base(arch) if arch.name == "x64-win" else 0)
+    first = param_base(arch) + (stack_arg_base(arch) if arch.name in ("x64-win", "mips-o32") else 0)
     out = {}
     for loc in agg.locs():
         if isinstance(loc, int):

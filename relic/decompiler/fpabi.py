@@ -735,4 +735,6 @@ def stack_arg_base(arch: ArchInfo) -> int:
         return 8                    # past the back chain and the LR save word
     if arch.name.startswith("ppc64"):
         return 96                   # the parameter save area past the 8 register doublewords
+    if arch.name == "mips-o32":
+        return 16                   # past the home slots of a0-a3
     return 32 if arch.name == "x64-win" else 0

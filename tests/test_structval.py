@@ -356,6 +356,7 @@ _PROGRAMS = {
     "structval_packed": ["swap", "tsum", "first", "mk", "main"],
     "structval_floats": ["addf", "dotf", "scl", "lenz", "mkfi", "usefi", "main"],
 }
+_O32 = ["swap", "tsum", "mk", "late", "grow", "main"]
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2", "O3"])
@@ -385,8 +386,9 @@ def _cross_roundtrip(cc: str, run: list[str], opt: str, prog: str, tmp_path, fla
     with open(hdr) as fp:
         header = fp.read()
     an.import_header(header)
-    code = {f: decompile(an, an.function_by_name(f)).text for f in _PROGRAMS[prog]}
-    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in _PROGRAMS[prog]]
+    funcs = _PROGRAMS.get(prog) or _O32
+    code = {f: decompile(an, an.function_by_name(f)).text for f in funcs}
+    body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in funcs]
     re_c = tmp_path / "re.c"
     re_c.write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
                     "extern int __printf_chk(int, const char *, ...);\n" + header + "\n" + "\n".join(body))
@@ -486,3 +488,17 @@ def test_cross_mips64el_integer_structs(opt, tmp_path):
         pytest.skip("needs mips64el-linux-gnuabi64-gcc and qemu-mips64el")
     code = _cross_roundtrip(cc, [qemu, "-L", "/usr/mips64el-linux-gnuabi64"], opt, "structval_packed", tmp_path)
     assert code["swap"].splitlines()[0] == "struct pair swap(struct pair a1)"
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+def test_cross_mips_o32_integer_structs(opt, tmp_path):
+    """MIPS o32 (big-endian), structs of int fields: 4-byte words in a0-a3 and then on the stack
+    past the 16-byte home area (late's struct tri straddles both), every struct result through
+    a pointer in a0."""
+    cc, qemu = shutil.which("mips-linux-gnu-gcc"), shutil.which("qemu-mips")
+    if cc is None or qemu is None or not os.path.isdir("/usr/mips-linux-gnu"):
+        pytest.skip("needs mips-linux-gnu-gcc and qemu-mips")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/mips-linux-gnu"], opt, "structval_o32", tmp_path)
+    assert next(ln for ln in code["late"].splitlines() if "late(" in ln) == \
+        "int late(int a1, int a2, int a3, struct pair a4, struct tri a5)"
+    assert next(ln for ln in code["grow"].splitlines() if "grow(" in ln) == "struct big grow(struct big a1, int a2)"
