@@ -140,7 +140,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -511,6 +511,67 @@ def _plan_arm(an: "Analysis", params: list, ret: str, structs: list, rst, vfp: b
     return out
 
 
+def _dword_pieces(st: _Struct, locs: list) -> list[Piece]:
+    """A struct's doublewords, each in the next of `locs` (a register or a stack offset): one
+    holding a single integer field is that field, else its bits (floats there too)."""
+    out = []
+    for k, loc in enumerate(locs):
+        e = 8 * k
+        inside = [f for f in st.fields if e <= f[0] < e + 8]
+        if len(inside) == 1 and inside[0][0] == e and inside[0][2] not in _FLOATS:
+            o, b, ct, name = inside[0]
+            out.append(Piece(loc, e, name, b * 8, False, ct))
+        else:
+            out.append(Piece(loc, e, None, min(64, (st.size - e) * 8), False, ""))
+    return out
+
+
+def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """PowerPC64 ELFv2 (little-endian): every argument takes doubleword positions in the
+    parameter save area, the first eight in r3-r10 and the rest on the stack; a struct takes as
+    many as it needs (it may straddle). A double, and each member of an HFA of doubles, goes in
+    the next FPR (f1-f13) and still uses up its positions. A struct result of up to 16 bytes
+    comes back in r3 / r4 (an HFA of doubles in f1-f8), a bigger one through r3."""
+    fps = [f"f{n}" for n in range(1, 14)]
+    pos = 0
+    out = Plan([], ret, ret_ptr="r3")
+
+    def loc(k):
+        return f"r{3 + k}" if k < 8 else (k - 8) * 8
+    if rst is not None:
+        if hfa(rst) == "double" and len(rst.fields) <= 8:
+            out.ret_pieces = [Piece(f"f{1 + k}", o, name, 64, True, ct) for k, (o, b, ct, name) in enumerate(rst.fields)]
+        elif hfa(rst) is not None:
+            return None             # (an HFA of floats: gcc converts each with VSX, not lifted yet)
+        elif rst.size <= 16:
+            out.ret_pieces = _dword_pieces(rst, ["r3", "r4"][:(rst.size + 7) // 8])
+        else:
+            out.ret_memory = True
+            pos = 1
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct == "long double":
+                return None
+            if ct in _FLOATS:
+                if not fps:
+                    return None
+                out.params.append(Param(t, loc=fps.pop(0)))
+            else:
+                out.params.append(Param(t, loc=loc(pos)))
+            pos += 1
+            continue
+        words = (st.size + 7) // 8
+        if hfa(st) == "double" and len(st.fields) <= len(fps):
+            out.params.append(Param(t, [Piece(fps.pop(0), o, name, 64, True, ct) for o, b, ct, name in st.fields]))
+        elif hfa(st) is not None or st.align > 8:
+            return None
+        else:
+            out.params.append(Param(t, _dword_pieces(st, [loc(pos + k) for k in range(words)])))
+        pos += words
+    return out
+
+
 def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | None:
     """`plan` for a prototype ({"ret", "params", "variadic"}, as `user_types["prototypes"]` keeps
     them)."""
@@ -532,6 +593,10 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_win64(an, params, ret, structs, rst)
     if arch.name.startswith("arm-aapcs"):
         return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
+    if arch.name == "ppc64-elfv2":
+        if an.bin.endian != "little":
+            return None                 # (big-endian ELFv2: the bytes of a register are the other way round)
+        return _plan_elfv2(an, params, ret, structs, rst)
     ints, sses = list(_INT_REGS), list(_SSE_REGS)
     out = Plan([], ret)
     if rst is not None:
@@ -588,6 +653,10 @@ def _a64(an: "Analysis") -> bool:
     return an.bin.arch == "arm64"
 
 
+def _ppc64(an: "Analysis") -> bool:
+    return an.bin.arch == "ppc64"
+
+
 def _arm(an: "Analysis") -> bool:
     return an.bin.arch == "arm"
 
@@ -622,7 +691,9 @@ def part_fields(an: "Analysis", name: str, n: int) -> list[list[tuple[int, int, 
         words = [e for e in range(0, st.size, 4) if any(o <= e < o + b or e <= o < e + 4 for o, b, _, _ in st.fields)]
         if len(words) == n:
             return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 4] for e in words]
-    if _a64(an) or _rv(an) or _win(an):
+    if _ppc64(an) and hfa(st) == "double" and len(st.fields) == n:
+        return [[(0, 64, ct)] for _, b, ct, _ in st.fields]
+    if _a64(an) or _rv(an) or _win(an) or _ppc64(an):
         eights = list(range(0, st.size, 8))
         if len(eights) == n:
             return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 8] for e in eights]
@@ -642,6 +713,8 @@ def part_floats(an: "Analysis", name: str, n: int) -> list[bool]:
         return [False] * n
     if _win(an):
         return [False] * n
+    if _ppc64(an):
+        return [hfa(st) == "double" and len(st.fields) == n] * n
     if _arm(an):
         return [hfa(st) == "double" and len(st.fields) == n or
                 hfa(st) == "float" and (len(st.fields) + 1) // 2 == n] * n

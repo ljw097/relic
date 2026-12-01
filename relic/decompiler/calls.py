@@ -269,6 +269,7 @@ _INT32 = ("int", "unsigned int", "uid_t", "gid_t", "pid_t", "mode_t", "socklen_t
 
 
 RESULT_AT = "resultat:"      # Intrinsic: an indirect result's place (its one argument), `size` bytes
+STRUCT_RET = "structret:"   # ... the place a callee returning a struct in memory writes it (aggabi), `size` bytes
 
 
 def indirect_result(an: "Analysis", arch: ArchInfo, target: int) -> int:
@@ -1194,7 +1195,10 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
     if p.ret_memory:
         if p.ret_ptr not in uses:
             return False
-        args.append(uses[p.ret_ptr])
+        from .aggabi import struct_of
+        rst = struct_of(an, p.ret)
+        ptr = uses[p.ret_ptr]
+        args.append(Intrinsic(f"{STRUCT_RET}{rst.size}", (ptr,), ptr.bits) if rst is not None else ptr)
     for prm in p.params:
         if prm.ref is not None:             # by reference (AArch64, Win64): the struct the pointer points to
             ptr = got.get(prm.ref) if isinstance(prm.ref, int) else uses.get(prm.ref)

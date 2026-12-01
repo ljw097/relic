@@ -457,3 +457,21 @@ def test_cross_arm_hardfloat_recompiles(prog, opt, tmp_path):
         assert sig == "double scale(struct mix a1, int a2)" and "a1.tag" in code["scale"], code["scale"]
     if prog == "structval_floats":
         assert next(ln for ln in code["scl"].splitlines() if "scl(" in ln) == "struct v3f scl(struct v3f a1, float a2)"
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", ["structval", "structval2", "structval_packed"])
+def test_cross_ppc64le_recompiles(prog, opt, tmp_path):
+    """PowerPC64 ELFv2 (little-endian): structs in doubleword positions, r3-r10 then the
+    parameter save area (late's second struct q on the stack), an HFA of doubles in FPRs that
+    still uses up its positions, a result of up to 16 bytes in r3 / r4, a bigger one through r3
+    (written at an address inside another local: one object); gcc's -O0 copies through VSX
+    `lxv` / `mfvsrld`. Floats packed in HFAs are not shown as structs on PowerPC yet."""
+    cc, qemu = shutil.which("powerpc64le-linux-gnu-gcc"), shutil.which("qemu-ppc64le")
+    if cc is None or qemu is None or not os.path.isdir("/usr/powerpc64le-linux-gnu"):
+        pytest.skip("needs powerpc64le-linux-gnu-gcc and qemu-ppc64le")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/powerpc64le-linux-gnu"], opt, prog, tmp_path)
+    if prog == "structval":
+        late = next(ln for ln in code["late"].splitlines() if "late(" in ln)
+        assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
+        assert "a1.tag" in code["scale"] and "return *result;" in code["make"]

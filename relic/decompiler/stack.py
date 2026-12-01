@@ -195,7 +195,7 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
         return frame.slots.setdefault(off, Slot(off))
 
     from .aggabi import STRUCT_COPY
-    from .calls import RESULT_AT
+    from .calls import RESULT_AT, STRUCT_RET
     extents: dict[int, int] = {}            # a struct passed by value from the stack: its size
     kinds: dict[int, set] = {}              # ... and which structs (several: a reused place)
 
@@ -241,6 +241,17 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
         elif isinstance(s, Assign) and s.dst not in frame.spoff:
             escaped.append(s.src)
         for e in escaped:
+            if isinstance(e, Intrinsic) and e.name.startswith(STRUCT_RET) and e.args:
+                # where a callee writes the struct it returns (aggabi): when that is not where a
+                # slot starts (gcc's `&var_98 + 4`), the bytes there are one object with the slot
+                # it starts in
+                off = frame.offset_of(e.args[0])
+                if off is not None:
+                    sl = slot(off)
+                    sl.taken = True
+                    if any(o < off < o + x.width for o, x in frame.slots.items() if x.kind == "local"):
+                        sl.width = max(sl.width, int(e.name[len(STRUCT_RET):]))
+                continue
             if isinstance(e, Intrinsic) and e.name.startswith(RESULT_AT) and e.args:
                 # where a callee writes its struct result (AArch64 x8): that many bytes, one object
                 off = frame.offset_of(e.args[0])

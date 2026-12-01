@@ -123,7 +123,9 @@ def _agg_vars(arch: ArchInfo, frame: Frame, agg) -> dict:
     in this function's IR, for a prototype with structs by value (aggabi)."""
     from .calls import param_base
     from .fpabi import stack_arg_base
-    first = param_base(arch) + stack_arg_base(arch)
+    # (the callee's view: past the return address, and Win64's home space for rcx..r9; PowerPC's
+    # parameter save area is in param_base already)
+    first = param_base(arch) + (stack_arg_base(arch) if arch.name == "x64-win" else 0)
     out = {}
     for loc in agg.locs():
         if isinstance(loc, int):

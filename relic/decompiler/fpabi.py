@@ -648,6 +648,17 @@ def place_args(arch: ArchInfo, classes: list[str], int_regs: tuple[str, ...],
                 out.append(int_regs[ncrn] if ncrn < len(int_regs) else None)
                 ncrn += 1
         return out
+    if arch.name == "ppc64-elfv2":
+        # ELFv2: every argument takes the next doubleword position (r3-r10); a float / double
+        # goes in the next FPR and still uses up its position
+        nf = 0
+        for k, c in enumerate(classes):
+            if c in "df":
+                out.append(fpr[nf] if nf < len(fpr) else None)
+                nf += 1
+            else:
+                out.append(int_regs[k] if k < len(int_regs) else None)
+        return out
     if arch.name == "arm-aapcs-vfp":
         # AAPCS-VFP: a double takes the first free aligned pair of single slots (d0-d7), a float
         # the first free slot (s0-s15) -- back-filling a hole a double left -- until one goes to

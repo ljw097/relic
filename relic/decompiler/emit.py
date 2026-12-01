@@ -871,6 +871,8 @@ class CWriter:
                         types = [self.an.resolve_type(self.agg_calls[id(st)][0].ret).strip() + " *"]
                     for k, a in enumerate(c.args):
                         t = types[k] if k < len(types) else ""
+                        if isinstance(a, Intrinsic) and a.name.startswith("structret:"):
+                            a = a.args[0]
                         if isinstance(a, StackAddr) and t.startswith("struct ") and t.count("*") == 1:
                             name = t[7:].replace("*", "").strip()
                             entry = self.an.struct_names.get(name)
@@ -1642,7 +1644,7 @@ class CWriter:
             return text, PREC_UNARY if text.startswith("*") else PREC_POSTFIX
         if isinstance(e, Intrinsic) and e.name.startswith(STRUCT):
             return self._struct_value(e), PREC_POSTFIX
-        if isinstance(e, Intrinsic) and e.name.startswith("resultat:"):
+        if isinstance(e, Intrinsic) and e.name.startswith(("resultat:", "structret:")):
             return self._expr(e.args[0])             # (an indirect result's place: its address)
         if isinstance(e, Intrinsic) and e.name.startswith(STRUCT_COPY):
             # the struct there, by value: `buf_48` (a local of that struct), `*p`, else the bytes
@@ -1674,6 +1676,8 @@ class CWriter:
         if plan.ret_memory:
             rest = ir.Call(c.target, c.args[1:], c.bits, tuple((k - 1, w) for k, w in c.fargs if k))
             dst = c.args[0] if c.args else None
+            if isinstance(dst, Intrinsic) and dst.name.startswith("structret:"):
+                dst = dst.args[0]
             target = self.expr(dst)
             ret = self.an.resolve_type(plan.ret).strip()
             own = self.__dict__.get("stack_structs", {}).get(dst.offset) if isinstance(dst, StackAddr) else None
@@ -1683,9 +1687,13 @@ class CWriter:
             elif isinstance(dst, StackAddr) and target.startswith("&"):
                 lhs = f"*({ret} *){target}"         # (a local of another type: its bytes)
             elif isinstance(dst, StackAddr):        # (a place reused for several types: its bytes)
-                lhs = f"*({self.an.resolve_type(plan.ret).strip()} *){self.expr(dst, PREC_UNARY)}"
+                lhs = f"*({ret} *){self.expr(dst, PREC_UNARY)}"
             else:
-                lhs = f"*{self.expr(dst, PREC_UNARY)}"
+                t = self.types.get(dst.name) if isinstance(dst, (Var, StackVar)) else None
+                if t is not None and t.ptr == 1 and t.base == ret:
+                    lhs = f"*{self.expr(dst, PREC_UNARY)}"
+                else:                           # (an address into some other object: its bytes)
+                    lhs = f"*({ret} *)({self.expr(dst)})"
             return f"{lhs} = {self.call(rest)};"
         return f"{self.vname(base)} = {self.call(c)};"
 
