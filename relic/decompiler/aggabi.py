@@ -140,7 +140,8 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2", "mips-n64", "mips-o32")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2",
+         "mips-n64", "mips-o32")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -540,7 +541,8 @@ def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
         return f"r{3 + k}" if k < 8 else (k - 8) * 8
     if rst is not None:
         if hfa(rst) == "double" and len(rst.fields) <= 8:
-            out.ret_pieces = [Piece(f"f{1 + k}", o, name, 64, True, ct) for k, (o, b, ct, name) in enumerate(rst.fields)]
+            out.ret_pieces = [Piece(f"f{1 + k}", o, name, 64, True, ct)
+                              for k, (o, b, ct, name) in enumerate(rst.fields)]
         elif hfa(rst) is not None:
             return None             # (an HFA of floats: gcc converts each with VSX, not lifted yet)
         elif rst.size <= 16:
