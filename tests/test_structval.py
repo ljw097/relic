@@ -475,3 +475,14 @@ def test_cross_ppc64le_recompiles(prog, opt, tmp_path):
         late = next(ln for ln in code["late"].splitlines() if "late(" in ln)
         assert late == "long late(long a1, long a2, long a3, long a4, long a5, struct q a6, struct q a7)"
         assert "a1.tag" in code["scale"] and "return *result;" in code["make"]
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+def test_cross_mips64el_integer_structs(opt, tmp_path):
+    """MIPS n64 (little-endian), integer structs: doubleword positions from a0, a result of up to
+    16 bytes in v0 / v1 (gcc builds it with `dins`). Floating point is not modelled on MIPS."""
+    cc, qemu = shutil.which("mips64el-linux-gnuabi64-gcc"), shutil.which("qemu-mips64el")
+    if cc is None or qemu is None or not os.path.isdir("/usr/mips64el-linux-gnuabi64"):
+        pytest.skip("needs mips64el-linux-gnuabi64-gcc and qemu-mips64el")
+    code = _cross_roundtrip(cc, [qemu, "-L", "/usr/mips64el-linux-gnuabi64"], opt, "structval_packed", tmp_path)
+    assert code["swap"].splitlines()[0] == "struct pair swap(struct pair a1)"

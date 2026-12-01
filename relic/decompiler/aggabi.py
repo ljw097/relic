@@ -140,7 +140,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
     return [Piece(at + o, o, name, b * 8, ct in _FLOATS, ct) for o, b, ct, name in st.fields]
 
 
-_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2")
+_ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2", "mips-n64")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -572,6 +572,40 @@ def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
     return out
 
 
+def _plan_n64(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """MIPS n64 (little-endian), integer structs: every argument takes the next doubleword
+    position, a0-a7 then the stack; a struct result of up to 16 bytes comes back in v0 / v1, a
+    bigger one through a pointer in a0. Floating point is not modelled on MIPS: a prototype with
+    a float or a struct holding one keeps the usual parameters."""
+    if any(ct in _FLOATS or ct == "long double" for st in [*structs, rst] if st is not None
+           for _, _, ct, _ in st.fields):
+        return None
+    if any(an.resolve_type(t).strip() in (*_FLOATS, "long double") for t in [*params, ret]):
+        return None
+    pos = 0
+    out = Plan([], ret, ret_ptr="a0")
+
+    def loc(k):
+        return f"a{k}" if k < 8 else (k - 8) * 8
+    if rst is not None:
+        if rst.size <= 16:
+            out.ret_pieces = _dword_pieces(rst, ["v0", "v1"][:(rst.size + 7) // 8])
+        else:
+            out.ret_memory = True
+            pos = 1
+    for t, st in zip(params, structs):
+        if st is None:
+            out.params.append(Param(t, loc=loc(pos)))
+            pos += 1
+            continue
+        if st.align > 8:
+            return None
+        words = (st.size + 7) // 8
+        out.params.append(Param(t, _dword_pieces(st, [loc(pos + k) for k in range(words)])))
+        pos += words
+    return out
+
+
 def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | None:
     """`plan` for a prototype ({"ret", "params", "variadic"}, as `user_types["prototypes"]` keeps
     them)."""
@@ -593,6 +627,10 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_win64(an, params, ret, structs, rst)
     if arch.name.startswith("arm-aapcs"):
         return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
+    if arch.name == "mips-n64":
+        if an.bin.endian != "little":
+            return None
+        return _plan_n64(an, params, ret, structs, rst)
     if arch.name == "ppc64-elfv2":
         if an.bin.endian != "little":
             return None                 # (big-endian ELFv2: the bytes of a register are the other way round)
@@ -654,7 +692,7 @@ def _a64(an: "Analysis") -> bool:
 
 
 def _ppc64(an: "Analysis") -> bool:
-    return an.bin.arch == "ppc64"
+    return an.bin.arch in ("ppc64", "mips64")
 
 
 def _arm(an: "Analysis") -> bool:
@@ -745,7 +783,8 @@ def set_struct_returns(an: "Analysis", func, fn) -> bool:
     from .ir import Cast, Intrinsic, Reg, Return
     parts = []
     for x in p.ret_pieces:
-        full = 128 if x.loc.startswith(("xmm", "v")) else 64     # (RISC-V fa0: 64)
+        # (xmm and AArch64's v registers: 128 bits; RISC-V fa0, ARM d0, MIPS v0: 64)
+        full = 128 if x.loc.startswith("xmm") or x.loc.startswith("v") and _a64(an) else 64
         r = Reg(x.loc, full)
         parts.append(Cast("low", r, x.bits) if x.bits < full else r)
     name = STRUCT + an.resolve_type(p.ret).strip()[7:].strip()
