@@ -86,3 +86,42 @@ def test_parallel_phi_swap():
             it.run()
             res.append(it.result)
         assert res[0] == res[1], (n, str(conv))
+
+
+# ------------------------------------------------------------- fewer variables (C writer's view)
+def _decl_count(text: str) -> int:
+    import re
+    body = text[text.index("{"):]
+    return len(re.findall(r"(?m)^    (?!return)\w[\w ]*[ *]+\w+(\[\d+\])?;(  //.*)?$", body))
+
+
+def test_accumulator_and_result_are_one_variable(flow_O2):
+    """`r` of `nested` lives in one register on the loop paths and is copied into the result's
+    on the exits; the copies are of one value (phi temporaries filled from the same variable or
+    the same constant at the end of a block), so they coalesce: no `result = total`."""
+    from relic.decompiler.emit import decompile
+    an = analyze(flow_O2)
+    text = decompile(an, an.function_by_name("nested")).text
+    assert _decl_count(text) == 4, text                 # r, i, j and gcc's running i * j
+    assert text.count(" = 0;") == 4, text               # (no repeated `= 0` of one that holds 0)
+
+
+def test_parameters_reused_through_32_bit_moves(flow_O2):
+    """`mov %edi, %eax` copies a 32-bit parameter into another 64-bit register; nothing reads the
+    upper half, so it is the parameter: gcd works on a1 and a2 and needs one temporary."""
+    from relic.decompiler.emit import decompile
+    an = analyze(flow_O2)
+    gcd = decompile(an, an.function_by_name("gcd")).text
+    assert _decl_count(gcd) == 1 and "a1 = a2;" in gcd, gcd
+    digsum = decompile(an, an.function_by_name("digsum")).text
+    assert _decl_count(digsum) == 2 and "a1 = " in digsum, digsum
+
+
+def test_socket_kept_in_one_variable(libcalls_O1):
+    from relic.decompiler.emit import decompile
+    an = analyze(libcalls_O1)
+    text = decompile(an, an.function_by_name("serve")).text
+    import re
+    m = re.search(r"(\w+) = socket\(", text)
+    assert m and _decl_count(text) == 2, text           # the address and the socket
+    assert f"listen({m[1]}, 5)" in text and f"return {m[1]};" in text, text
