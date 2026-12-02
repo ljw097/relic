@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import copy
 
-from .ir import (TERMINATORS, Assign, Expr, IRFunction, Phi, Var, map_stmt, stmt_defs, stmt_exprs, transform,
+from .ir import (TERMINATORS, Assign, Const, Expr, IRFunction, Phi, Var, map_stmt, stmt_defs, stmt_exprs, transform,
                  walk)
 
 
@@ -107,6 +107,67 @@ def _insert_copies(fn: IRFunction) -> list[Assign]:
     return copies
 
 
+def _low_copies(fn: IRFunction):
+    """`x = zext64(low32(y))` (a 32-bit value moved between 64-bit registers) where nothing ever
+    reads more of x than those 32 bits: the copy `x = y`, which coalescing can then merge (`sock2
+    = sock` gone). The bits above are then y's, which nobody looks at."""
+    from .ir import Cast
+    full: set[Var] = set()          # variables some statement reads more than 32 bits of
+    feeds: dict[Var, list[Var]] = {}            # x -> the y it is a copy or phi of
+
+    def visit(e):
+        if isinstance(e, Cast) and e.kind == "low" and e.bits <= 32 and isinstance(e.a, Var):
+            return                                              # (only its low bits)
+        if isinstance(e, Var):
+            full.add(e)
+            return
+        from .ir import children
+        for k in children(e):
+            visit(k)
+    cands, phis = [], []
+    for s in fn.stmts():
+        if isinstance(s, Assign) and isinstance(s.dst, Var):
+            src = s.src
+            if isinstance(src, Phi):
+                for _, v in src.sources:
+                    if isinstance(v, Var):
+                        feeds.setdefault(s.dst, []).append(v)
+                    elif _low_move(v, s.dst.bits) is not None:
+                        phis.append(s)
+                    else:
+                        visit(v)
+                continue
+            if isinstance(src, Var):
+                feeds.setdefault(s.dst, []).append(src)
+                continue
+            if _low_move(src, s.dst.bits) is not None:
+                cands.append(s)
+        for top in stmt_exprs(s):
+            visit(top)
+    # a variable copied (or phi'd) into one read in full is read in full
+    work = list(full)
+    while work:
+        for y in feeds.get(work.pop(), ()):
+            if y not in full:
+                full.add(y)
+                work.append(y)
+    for s in cands:
+        if s.dst not in full:
+            s.src = s.src.a.a
+    for s in phis:
+        if s.dst not in full:
+            s.src = Phi(tuple((p, _low_move(v, s.dst.bits) or v) for p, v in s.src.sources), s.src.bits)
+
+
+def _low_move(e, bits: int):
+    """y for `zext64(low32(y))` / `sext64(low32(y))` of a variable y as wide as the result."""
+    from .ir import Cast
+    if isinstance(e, Cast) and e.kind in ("zext", "sext") and e.bits == bits and isinstance(e.a, Cast) and \
+            e.a.kind == "low" and e.a.bits == 32 and isinstance(e.a.a, Var) and e.a.a.bits == bits:
+        return e.a.a
+    return None
+
+
 def _values(fn: IRFunction) -> dict[Var, Var]:
     """Variables defined once, by a copy of another defined once: the variable whose value they
     hold. Two such variables with the same value do not interfere even where both are live."""
@@ -183,16 +244,37 @@ def _interference(fn: IRFunction, only: set | None = None) -> dict[Var, set[Var]
     from collections import defaultdict
     graph: dict[int, set[int]] = defaultdict(set)
     for a, b in fn.blocks.items():
+        # copies earlier in the block: at a copy `d = x`, the variables a copy of the same value
+        # set and nothing changed since hold what d gets (two phi temporaries filled from one
+        # value at the end of a block do not interfere)
+        same: dict[int, set[int]] = {}
+        cur: dict[int, object] = {}
+        for s in b.stmts:
+            vx = None
+            if isinstance(s, Assign) and isinstance(s.src, Var) and s.src in ids:
+                vx = val[ids[s.src]]
+            elif isinstance(s, Assign) and isinstance(s.src, Const):
+                vx = ("const", s.src.value, s.src.bits)      # (the same constant: the same value)
+            if vx is not None:
+                hold = {v for v, w in cur.items() if w == vx}
+                if hold:
+                    same[id(s)] = hold
+            for d in defs_of[id(s)]:
+                cur.pop(d, None)
+            if vx is not None:
+                for d in defs_of[id(s)]:
+                    cur[d] = vx
         live = set().union(*(live_in[s] for s in succs[a])) if succs[a] else set()
         for s in reversed(b.stmts):
             defs = defs_of[id(s)]
             skip = ids.get(s.src) if isinstance(s, Assign) and isinstance(s.src, Var) else None
+            hold = same.get(id(s), ())
             for d in defs:
                 if want is not None and d not in want:
                     continue
                 vd = val[d]
                 others = [v for v in (live & want if want is not None else live)
-                          if v != d and v != skip and val[v] != vd]
+                          if v != d and v != skip and val[v] != vd and v not in hold]
                 mine = graph[d]
                 mine.update(others)
                 for v in others:
@@ -215,6 +297,7 @@ def out_of_ssa(fn: IRFunction) -> IRFunction:
     """Return a copy of SSA `fn` with phis removed and variables coalesced."""
     fn = copy.deepcopy(fn)
     _prune_dead(fn)
+    _low_copies(fn)
     copies = _insert_copies(fn)
     # (only variables a copy connects can merge: interference between them is all that is asked)
     related = {v for cp in copies for v in (cp.dst, cp.src) if isinstance(v, Var)}
@@ -296,7 +379,65 @@ def out_of_ssa(fn: IRFunction) -> IRFunction:
                 s.defs = [(r, names[cls(v)] if isinstance(v, Var) else v) for r, v in s.defs]
             kept.append(s)
         b.stmts = kept
+    _drop_known_constants(fn)
     return fn
+
+
+def _drop_known_constants(fn: IRFunction):
+    """`x = C` where x holds C on every path already (merged copies of one constant: `total = 0`
+    before a loop whose entry also set its accumulator to 0)."""
+    preds: dict[int, list[int]] = {a: [] for a in fn.blocks}
+    for a, b in fn.blocks.items():
+        for t in b.succs:
+            if t in preds:
+                preds[t].append(a)
+
+    def transfer(b, known: dict, drop: list | None = None) -> dict:
+        known = dict(known)
+        for s in b.stmts:
+            if isinstance(s, Assign) and isinstance(s.dst, Var) and isinstance(s.src, Const):
+                if known.get(s.dst) == s.src and drop is not None:
+                    drop.append(s)
+                known[s.dst] = s.src
+                continue
+            for d in stmt_defs(s):
+                if isinstance(d, Var):
+                    known.pop(d, None)
+        return known
+    out: dict[int, dict | None] = {a: None for a in fn.blocks}
+    order = list(fn.blocks)
+
+    def entry_of(a):
+        if a == fn.addr or not preds[a]:
+            return {}
+        ins = [out[p] for p in preds[a] if out[p] is not None]
+        if not ins:
+            return None
+        first = ins[0]
+        return {k: v for k, v in first.items() if all(o.get(k) == v for o in ins[1:])}
+    for _ in range(len(order) + 8):
+        changed = False
+        for a in order:
+            inn = entry_of(a)
+            if inn is None:
+                continue
+            new = transfer(fn.blocks[a], inn)
+            if new != out[a]:
+                out[a] = new
+                changed = True
+        if not changed:
+            break
+    else:
+        return                                  # (no fixpoint: leave the code as it is)
+    for a in order:
+        inn = entry_of(a)
+        if inn is None:
+            continue
+        drop: list = []
+        transfer(fn.blocks[a], inn, drop)
+        if drop:
+            ids = {id(s) for s in drop}
+            fn.blocks[a].stmts = [s for s in fn.blocks[a].stmts if id(s) not in ids]
 
 
 __all__ = ["out_of_ssa"]

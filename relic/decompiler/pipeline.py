@@ -287,6 +287,7 @@ def _simplify(an: "Analysis", fn: IRFunction, arch: ArchInfo, agg=None):
         if forward_local_constants(fn):         # x87 code keeps the constants of a call sequence in the frame
             drop_dead_locals(fn)
             _dce(fn)
+    _fold_pass(fn)          # (`low8(x) & 0 | ...` of a `setne` reads x once: then it can be inlined)
     inline_single_use(fn)
     if arch.name == "x86-cdecl":
         from .fpconst import narrow_x87

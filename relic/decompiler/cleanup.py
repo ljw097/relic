@@ -731,6 +731,7 @@ def inline_single_use(fn: IRFunction) -> bool:
                 if isinstance(d, Var):
                     defs[d.name] = defs.get(d.name, 0) + 1
         changed = False
+        live = None
         for b in fn.blocks.values():
             k = 0
             while k < len(b.stmts):
@@ -745,7 +746,13 @@ def inline_single_use(fn: IRFunction) -> bool:
                     k += 1
                     continue
                 v, src = cand
-                if uses.get(v.name) != 1 or defs.get(v.name) != 1 or v.version != 0 or not v.name.startswith("_v"):
+                if v.version != 0 or not v.name.startswith("_v"):
+                    k += 1
+                    continue
+                several = uses.get(v.name) != 1 or defs.get(v.name) != 1
+                if several and defs.get(v.name, 0) > 1 and live is None:
+                    live = _live_names(fn)
+                if several and (defs.get(v.name, 0) <= 1 or live is None):
                     k += 1
                     continue
                 names, mem = _reads(src)
@@ -772,6 +779,15 @@ def inline_single_use(fn: IRFunction) -> bool:
                         break
                     if any(getattr(d, "name", None) in names for d in stmt_defs(t)):
                         break
+                if target is not None and several:
+                    # (one of several definitions of the name: this one's only read is the target,
+                    # and nothing reads the name after it before it is set again)
+                    tb, j = target
+                    t = tb.stmts[j]
+                    reads = sum(1 for top in ([t.call] if isinstance(t, _CS) else stmt_exprs(t))
+                                for x in walk(top) if x == v)
+                    if reads != 1 or v.name in _live_after(tb, j, live):
+                        target = None
                 if target is None:
                     k += 1
                     continue
@@ -782,8 +798,45 @@ def inline_single_use(fn: IRFunction) -> bool:
                 map_stmt(t, lambda e, v=v, src=src: transform(e, lambda x: src if x == v else x))
                 del b.stmts[k]
                 changed = changed_any = True
+                # (the liveness worked out stays safe: folding only shortens what is live)
         if not changed:
             return changed_any
+
+
+def _live_names(fn: IRFunction) -> dict[int, set[str]]:
+    """Variable names live out of each block (names, after out-of-SSA)."""
+    from .ir import CallStmt as _CS, stmt_defs
+    gen, kill = {}, {}
+    for a, b in fn.blocks.items():
+        g, k = set(), set()
+        for s in b.stmts:
+            for top in ([s.call] if isinstance(s, _CS) else stmt_exprs(s)):
+                g |= {x.name for x in walk(top) if isinstance(x, Var)} - k
+            k |= {d.name for d in stmt_defs(s) if isinstance(d, Var)}
+        gen[a], kill[a] = g, k
+    live_in = {a: set() for a in fn.blocks}
+    out = {a: set() for a in fn.blocks}
+    changed = True
+    while changed:
+        changed = False
+        for a in reversed(list(fn.blocks)):
+            o = set().union(*(live_in[t] for t in fn.blocks[a].succs if t in live_in))
+            i = gen[a] | (o - kill[a])
+            if i != live_in[a] or o != out[a]:
+                live_in[a], out[a] = i, o
+                changed = True
+    return out
+
+
+def _live_after(b, j: int, live: dict) -> set[str]:
+    """Names live just after statement j of block b."""
+    from .ir import CallStmt as _CS, stmt_defs
+    cur = set(live.get(b.addr, ()))
+    for s in reversed(b.stmts[j + 1:]):
+        cur -= {d.name for d in stmt_defs(s) if isinstance(d, Var)}
+        for top in ([s.call] if isinstance(s, _CS) else stmt_exprs(s)):
+            cur |= {x.name for x in walk(top) if isinstance(x, Var)}
+    return cur
 
 
 def _clean(e: Expr, bits: int, defs: dict, an: "Analysis", ret_reg: str, seen: set) -> bool:

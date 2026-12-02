@@ -40,6 +40,19 @@ def _trivial(e: Expr) -> bool:
     return isinstance(e, (Const, Var))
 
 
+def _widened(e: Expr) -> bool:
+    """A variable's low bits extended (`movslq %eax, %r8`: the int as an index): as cheap to
+    repeat as the variable, and no variable of its own in C."""
+    if isinstance(e, Cast) and e.kind in ("sext", "zext"):
+        x = e.a.a if isinstance(e.a, Cast) and e.a.kind == "low" else e.a
+        return isinstance(x, Var)
+    return False
+
+
+def _widened_var(e: Cast) -> Var:
+    return e.a.a if isinstance(e.a, Cast) and e.a.kind == "low" else e.a
+
+
 def _movable(e: Expr) -> bool:
     """Pure and load-free: can be substituted anywhere in SSA."""
     return not _has(e, Load, Call)
@@ -349,6 +362,14 @@ def _simp_node(e: Expr) -> Expr:
         whole = _halves_joined(e)
         if whole is not None:
             return whole
+    if isinstance(e, Cast) and e.kind == "low" and isinstance(e.a, BinOp) and e.a.op in ("|", "^"):
+        # the low bits of `x | (y & 0xffffffff00000000)` are x's (a struct's field put in the
+        # low half of a register whose high half is left as it was)
+        m = mask(e.bits)
+        if _no_bits(e.a.b, m) and _droppable(e.a.b):
+            return Cast("low", e.a.a, e.bits)
+        if _no_bits(e.a.a, m) and _droppable(e.a.a):
+            return Cast("low", e.a.b, e.bits)
     if isinstance(e, BinOp) and e.op == "&" and isinstance(e.b, Const) and isinstance(e.a, BinOp) and \
             e.a.op in ("|", "^"):
         # (x & K | y) & M == y & M when K and M share no bits: a register merged lane by lane
@@ -529,8 +550,8 @@ def _propagate(fn: IRFunction) -> bool:
             if len(vals) == 1 and isinstance(next(iter(vals)), Const):
                 sub[v] = next(iter(vals))
             continue
-        if _trivial(src):
-            sub[v] = src
+        if _trivial(src) or _widened(src) and uses.get(_widened_var(src), 0) > 1:
+            sub[v] = src            # (the variable widened stays a variable anyway)
         elif _movable(src) and uses.get(v, 0) == 1:
             sub[v] = src
         elif v.name in _FLAG_NAMES and not isinstance(src, Ite) and _droppable(src) and sum(1 for _ in walk(src)) <= 8:
@@ -549,6 +570,10 @@ def _forward_loads(fn: IRFunction) -> bool:
     # forwarding moves an expression from one statement into another: every other
     # variable keeps its use count, so one count serves the whole pass
     uses = _count_uses(fn)
+    npreds: dict[int, int] = {}
+    for b in fn.blocks.values():
+        for t in set(b.succs):
+            npreds[t] = npreds.get(t, 0) + 1
     for b in fn.blocks.values():
         di = 0
         while di < len(b.stmts):
@@ -558,18 +583,36 @@ def _forward_loads(fn: IRFunction) -> bool:
                     or not _has(src, Load) or _has(src, Call) or uses.get(ds.dst, 0) != 1:
                 di += 1
                 continue
-            use_idx = None
+            use_idx, where, clear = None, b, True
             for j in range(di + 1, len(b.stmts)):
                 st = b.stmts[j]
                 if _uses_var(st, ds.dst):
                     use_idx = j
                     break
                 if isinstance(st, BARRIERS):
+                    clear = False
                     break  # a memory write sits between the load and its use
+            if use_idx is None and clear:
+                # (or at the head of a block only this one leads to: a flag of a `cmp` with
+                # memory read by the second of two conditional jumps)
+                for t in dict.fromkeys(b.succs):
+                    tb = fn.blocks.get(t)
+                    if tb is None or t == b.addr or npreds.get(t) != 1:
+                        continue
+                    for j, st in enumerate(tb.stmts):
+                        if isinstance(st, Assign) and isinstance(st.src, Phi):
+                            break
+                        if _uses_var(st, ds.dst):
+                            use_idx, where = j, tb
+                            break
+                        if isinstance(st, BARRIERS):
+                            break
+                    if use_idx is not None:
+                        break
             if use_idx is None:
                 di += 1
                 continue
-            map_stmt(b.stmts[use_idx], lambda e, v=ds.dst, src=src: _subst(e, {v: src}))
+            map_stmt(where.stmts[use_idx], lambda e, v=ds.dst, src=src: _subst(e, {v: src}))
             del b.stmts[di]
             uses.pop(ds.dst, None)
             changed = True
