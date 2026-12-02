@@ -199,18 +199,20 @@ class CWriter:
         self.ftypes = float_types(prep.fn, fparams, prep.ret_float, lambda st: callee_ret(an, st),
                                   lambda w: fp_result_reg(prep.arch, w))
         self._bit_built_not_floats(fparams)
-        from .fpabi import is_fp_arch
-        if is_fp_arch(prep.arch):
+        from .fpabi import is_fp_arch, soft_float
+        if is_fp_arch(prep.arch) or soft_float(prep.arch):
             # a float a call returns is that wide, whatever else its register is used for later
-            # (ARM: a float result in s0 is the low half of d0)
+            # (ARM: a float result in s0 is the low half of d0; soft float: r0, or r0:r1 as one)
             for st in prep.fn.stmts():
                 if isinstance(st, CallStmt):
                     w = callee_ret(an, st)
                     if w in (32, 64):
-                        reg = fp_result_reg(prep.arch, w)
+                        reg = "r0" if soft_float(prep.arch) else fp_result_reg(prep.arch, w)
                         v = next((v for r, v in st.defs if r == reg), None)
-                        if isinstance(v, Var) and self.ftypes.get(v.name, w) != w:
-                            self.ftypes[v.name] = w
+                        if not isinstance(v, Var):
+                            continue
+                        if self.ftypes.get(v.name, w) != w or soft_float(prep.arch) and v.bits == w:
+                            self.ftypes[v.name] = w     # (soft float: the r0 / r0:r1 result is untyped yet)
         for name, w in list(self.ftypes.items()):
             cur = self.types.get(name)
             if cur is not None and cur.ptr and name not in fparams:
@@ -1332,6 +1334,9 @@ class CWriter:
             elif text.startswith(f"(({int_type(e.bits)} *)"):     # (`((int64_t *)&v)[1]`: a double there)
                 text = f"(({ft} *)" + text[len(f"(({int_type(e.bits)} *)"):]
             return f"({text})" if prec > PREC_UNARY and text.startswith("*") else text
+        if isinstance(e, BinOp) and e.op in ("|", "<<", "&", "^", ">>u") and e.bits == w and w in (32, 64):
+            # an integer computation of the bits (halves put together): those bits are the float
+            return self._as_float(e, w)
         return self.expr(e, prec)
 
     _FCMP_C = {"f<": "<", "f<=": "<=", "f==": "==", "f!=": "!=", "f<u": "<", "f<=u": "<=", "f==u": "==",

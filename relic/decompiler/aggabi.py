@@ -45,6 +45,7 @@ class Param:
     ref: str | int | None = None    # a struct passed by reference (AArch64 over 16 bytes, Win64 not
                                     # 1/2/4/8): the register, or stack offset, of its address
     lane: int = 0           # a scalar in the high bits of its register (ARM VFP `s3`: d1's bits 32-63)
+    hi: str | int | None = None     # a soft-float double's high word (`loc` holds the low one)
 
     @property
     def is_struct(self) -> bool:
@@ -63,7 +64,8 @@ class Plan:
         """Every register / stack offset a parameter (or the result pointer) arrives in, in C order."""
         out: list[str | int] = [self.ret_ptr] if self.ret_memory else []
         for p in self.params:
-            out += [p.ref] if p.ref else [x.loc for x in p.pieces] if p.pieces else [p.loc]
+            out += [p.ref] if p.ref else [x.loc for x in p.pieces] if p.pieces else \
+                [p.loc] if p.hi is None else [p.loc, p.hi]
         return out
 
 
@@ -473,7 +475,18 @@ def _plan_arm(an: "Analysis", params: list, ret: str, structs: list, rst, vfp: b
                     return None         # (on the stack: the usual parameters)
                 out.params.append(Param(t, loc=f"d{k // 2}", lane=32 * (k % 2)))
                 continue
-            if ct in _FLOATS or ct in ("long long", "unsigned long long", "int64_t", "uint64_t", "long double"):
+            if ct in ("double", "long double") and not vfp:
+                # (soft float: an even register pair, or an 8-aligned pair of stack words)
+                if len(rs) % 2:
+                    rs.pop(0)
+                if rs:
+                    out.params.append(Param(t, loc=rs.pop(0), hi=rs.pop(0)))
+                else:
+                    stack += stack % 8
+                    out.params.append(Param(t, loc=stack, hi=stack + 4))
+                    stack += 8
+                continue
+            if ct in ("long long", "unsigned long long", "int64_t", "uint64_t", "long double"):
                 return None             # (8-byte integers and soft floats in register pairs: the usual parameters)
             if rs:
                 out.params.append(Param(t, loc=rs.pop(0)))

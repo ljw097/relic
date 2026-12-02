@@ -147,9 +147,15 @@ def _agg_vars(arch: ArchInfo, frame: Frame, agg) -> dict:
 def _join_abi_pieces(an: "Analysis", func: "Function", fn: IRFunction, arch: ArchInfo):
     """Values the ABI splits over several registers / stack words, made one again: RV32's
     doubles in integer register pairs, x86's word-by-word copies of a wide argument."""
-    if arch.bits == 32 and arch.name.startswith("riscv"):
+    from .fpabi import soft_float
+    if arch.bits == 32 and arch.name.startswith("riscv") or soft_float(arch):
         from .fpabi import float_int_params, join_pair_params
-        pairs = [r for r, _ in float_int_params(an, arch, func.addr) if ":" in r]
+        from .aggabi import func_plan
+        agg = func_plan(an, func) if soft_float(arch) else None
+        if agg is not None:                 # (a prototype with structs by value says where they are)
+            pairs = [f"{p.loc}:{p.hi}" for p in agg.params if isinstance(p.hi, str)]
+        else:
+            pairs = [r for r, _ in float_int_params(an, arch, func.addr) if ":" in r]
         if pairs:
             join_pair_params(fn, pairs)
     if arch.name == "x86-cdecl":
@@ -203,6 +209,14 @@ def _params(an: "Analysis", func: "Function", frame: Frame, arch: ArchInfo) -> l
     fints = [r for r, _ in float_int_params(an, arch, func.addr)]       # RISC-V: floats past fa7
     halves = {x for r in fints for x in r.split(":")}
     ints = [r for r in _livein_arg_regs(an, arch, func.addr) if r not in halves]
+    from .fpabi import soft_float
+    if soft_float(arch) and halves:
+        # (soft float: a register left empty before an aligned double -- `f(int, double)` puts the
+        # double in r2:r3 -- is no parameter of its own)
+        from .calls import livein_regs
+        real = livein_regs(an, arch, func.addr)
+        ints = [r for r in ints if r in real or not any(h for h in halves if int_arg_regs(arch).index(h) >
+                                                          int_arg_regs(arch).index(r))]
     fpl = fp_params(an, arch, func.addr)
     fints = [r.split(":")[0] for r in fints]          # (RV32: a pair is named after its low register)
     m = objc_method(an.name(func.addr) or "")
@@ -211,6 +225,9 @@ def _params(an: "Analysis", func: "Function", frame: Frame, arch: ArchInfo) -> l
         n = 2 + m[2].count(":")
         ints = list(int_arg_regs(arch)[:n]) + [r for r in ints if r not in int_arg_regs(arch)[:n]]
     params = ints + [r for r, _ in fpl] + fints
+    from .fpabi import soft_float
+    if soft_float(arch):                    # (soft-float ARM: floats among the integers, by register)
+        params.sort(key=lambda r: int_arg_regs(arch).index(r) if r in int_arg_regs(arch) else 99)
     order = positional_order(arch, ints, fpl)
     if order is not None:                   # PowerPC64: in the order C had them
         params = [params[k] for k in order] + fints

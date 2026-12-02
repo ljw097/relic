@@ -350,7 +350,9 @@ def test_cli(types_O0, tmp_path):
 def test_bundled_prototypes_shape_library_calls(libcalls_O1):
     an = analyze(libcalls_O1)
     assert "socket(AF_INET, SOCK_STREAM, 0)" in _c(an, "serve") and "listen(" in _c(an, "serve")
-    assert re.search(r"bind\(\w+, &\w+, 16\)", _c(an, "serve"))
+    # (the sockaddr_in filled a field at a time is one 16-byte object: its address, or the array)
+    assert re.search(r"bind\(\w+, &?\w+, 16\)", _c(an, "serve"))
+    assert re.search(r"char \w+\[(1[6-9]|2\d)\];", _c(an, "serve")), _c(an, "serve")
     assert "mmap(0, a1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)" in _c(an, "region")  # -1: an `int`
     assert "strtoul(a1, " in _c(an, "parse_num") and ", 16)" in _c(an, "parse_num")
     assert 'execl("/bin/sh", "sh", "-c", "id", 0)' in _c(an, "shell")   # variadic: what was set

@@ -41,6 +41,10 @@ def decompile_ir(an, func, optimize: bool = True):
         set_struct_returns(an, func, fn)
         fn = run_passes(to_ssa(fn, arch), arch)
     fn = recover_calls(fn, an, arch)
+    from .fpabi import soft_float
+    if soft_float(arch):
+        from .passes import _join_pairs
+        _join_pairs(fn)        # (doubles in r0:r1 handed to calls / returned from them: one value again)
     _dce(fn)  # call uses not selected as arguments (stack pointer, scratch registers) are gone
     return fn
 

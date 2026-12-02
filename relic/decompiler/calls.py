@@ -1059,6 +1059,7 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
     defs: dict | None = None
     for b in fn.blocks.values():
         consumed: set[int] = set()
+        pending: dict[int, list] = {}           # statements to put after a call (soft-float results)
         for k, s in enumerate(b.stmts):
             if not isinstance(s, CallStmt) or s.call.args:
                 continue
@@ -1079,6 +1080,9 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
                 n = 2 + sel.count(":")
                 placed = list(argregs[:n]) + [None] * (n - len(argregs))
             elif _agg_call(an, arch, fn, b, k, s, name, uses, consumed):
+                after = _soft_double_result(an, arch, s, f, name)
+                if after:
+                    pending[id(s)] = after
                 continue                            # (structs by value: see aggabi)
             elif fsig is not None:
                 classes = arg_classes(None, None, fsig, ldouble=arch.name == "x64-sysv")
@@ -1086,7 +1090,9 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
             elif sig is not None:
                 fmt = _read_format(an, uses.get(argregs[sig.fmt])) if sig.fmt is not None and \
                     sig.fmt < len(argregs) else None
-                if is_fp_arch(arch) and (fmt is not None or any(t in ("double", "float") for t in sig.types)):
+                from .fpabi import soft_float as _soft_sig
+                if (is_fp_arch(arch) or _soft_sig(arch)) and \
+                        (fmt is not None or any(t in ("double", "float") for t in sig.types)):
                     classes = arg_classes(sig, fmt, scan="scanf" in (name or ""), ldouble=arch.name == "x64-sysv")
                     placed = place_args(arch, classes, argregs, variadic=fmt is not None,
                                         fixed=sig.fmt + 1 if sig.fmt is not None else None)
@@ -1115,12 +1121,24 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
                 fints = dict(float_int_params(an, arch, tgt))      # RISC-V: floats past fa7
                 halves = {x for r in fints for x in r.split(":")}
                 selected = [r for r in selected if r not in halves]
+                from .fpabi import soft_float as _soft
+                if _soft(arch) and halves:              # (the padding before an aligned double: see pipeline)
+                    real = livein_regs(an, arch, tgt)
+                    selected = [r for r in selected if r in real or not any(
+                        argregs.index(h) > argregs.index(r) for h in halves)]
                 slots = stack_param_slots(an, arch, tgt) if stack_params_used(arch) else []
-                if fps or slots:
+                if fps or slots or fints:
                     placed = selected + [r for r, _ in fps] + ["=" + r for r in fints] + [None] * len(slots)
                     classes = ["i"] * len(selected) + ["d"] * len(fps) + \
                         ["f" if w == 32 else "d" for w in fints.values()] + \
                         [{32: "f", 80: "L"}.get(fw, "d") if fw else "i" for _, _, fw in slots]
+                    from .fpabi import soft_float
+                    if soft_float(arch):           # (soft float: in register order, as C has them)
+                        head = len(selected) + len(fints)
+                        key = lambda k: argregs.index(placed[k].lstrip("=").split(":")[0])  # noqa: E731
+                        idx = sorted(range(head), key=key)
+                        placed = [placed[k] for k in idx] + placed[head:]
+                        classes = [classes[k] for k in idx] + classes[head:]
                     order = positional_order(arch, selected, fps)
                     if order is not None:            # (the parameters' C order: see pipeline)
                         head = len(selected) + len(fps)
@@ -1209,9 +1227,39 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
             s.call = Call(target, tuple(args), s.call.bits, tuple(fargs))
             used = dict.fromkeys(x for r in placed if r is not None for x in fp_part(r.lstrip("="))[0].split(":"))
             s.uses = [(r, uses[r]) for r in used if r in uses]
+            after = _soft_double_result(an, arch, s, f, name)
+            if after:
+                pending[id(s)] = after
         if consumed:
             b.stmts = [t for j, t in enumerate(b.stmts) if j not in consumed]
+        if pending:
+            out = []
+            for t in b.stmts:
+                out.append(t)
+                out += pending.get(id(t), [])
+            b.stmts = out
     return fn
+
+
+def _soft_double_result(an: "Analysis", arch: ArchInfo, s: CallStmt, f, name: str | None) -> list:
+    """Soft-float ARM: a callee returning a double leaves it in r0:r1 -- the call's result is that
+    one 64-bit value, and r0 / r1 after it are its halves (the statements to put after the call)."""
+    from .fpabi import fp_return, ret_bits_of, soft_float
+    if not soft_float(arch) or s.tail:
+        return []
+    w = fp_return(an, f) if f is not None and not f.is_import else ret_bits_of(name)
+    if w != 64:
+        return []
+    defs = dict(s.defs)
+    lo, hi = defs.get("r0"), defs.get("r1")
+    if not isinstance(lo, Var):
+        return []
+    whole = Var(f"{lo.name}d", lo.version, 64)
+    s.defs = [(r, whole if r == "r0" else v) for r, v in s.defs if r != "r1"]
+    after = [Assign(s.addr, lo, Cast("low", whole, 32))]
+    if isinstance(hi, Var):
+        after.append(Assign(s.addr, hi, Extract(whole, 32, 32)))
+    return after
 
 
 def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: CallStmt, name: str | None,
@@ -1299,9 +1347,19 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
             fargs.append((len(args), 32))
             args.append(Extract(v, prm.lane, 32))
             continue
+        if prm.hi is not None:              # (soft float: a double in two words)
+            lo, hi = value(prm.loc, 32, False), value(prm.hi, 32, False)
+            if lo is None or hi is None:
+                return False
+            fargs.append((len(args), 64))
+            args.append(BinOp("|", BinOp("<<", Cast("zext", hi, 64), Const(32, 8), 64), Cast("zext", lo, 64), 64))
+            continue
         v = value(prm.loc, 32 if an.resolve_type(prm.ctype).strip() == "float" else 64, fl)
         if v is None:
             return False
+        from .fpabi import soft_float
+        if soft_float(arch) and an.resolve_type(prm.ctype).strip() == "float":
+            fl = True                       # (soft float: a float's bits in a core register)
         if fl:
             fargs.append((len(args), v.bits))
         args.append(v)

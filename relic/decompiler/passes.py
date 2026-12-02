@@ -26,7 +26,7 @@ from .interp import InterpError, apply_binop, apply_cast, apply_unop
 from .ir import _LEAVES  # noqa: I001 - (the kinds without sub-expressions)
 from .ir import (BARRIERS, Assign, BinOp, Branch, Call, CallStmt, Cast, Const, Effect, Expr, Extract, Intrinsic,
                  IRFunction, Ite, Jump, Load, Phi, Return, UnOp, Unknown, Var, children, has, mask, stmt_defs,
-                 stmt_exprs, transform, walk)
+                 Store, stmt_exprs, transform, walk)
 
 MAX_ITERS = 64
 
@@ -191,6 +191,34 @@ def _negation(x: Expr, y: Expr) -> bool:
     return _same_cond(x, _not(y)) or _same_cond(_not(x), y)
 
 
+def _half_of(e: Expr, w: int):
+    """(x, which half) when `e` is the low or high `w` bits of a 2*w-bit `x`, widened back."""
+    if not (isinstance(e, Cast) and e.kind == "zext" and e.a.bits == w):
+        return None
+    h = e.a
+    if isinstance(h, Cast) and h.kind == "low" and h.a.bits == 2 * w:
+        x = h.a
+        if isinstance(x, BinOp) and x.op == ">>u" and isinstance(x.b, Const) and x.b.value == w:
+            return x.a, 1
+        return x, 0
+    if isinstance(h, Extract) and h.lo == w and h.a.bits == 2 * w:
+        return h.a, 1
+    return None
+
+
+def _halves_joined(e: BinOp):
+    """`zext(hi(x)) << 32 | zext(lo(x))` is x: a value taken apart into a register pair and
+    put together again (soft-float ARM's doubles in r0:r1)."""
+    w = e.bits // 2
+    for sh, lo in ((e.a, e.b), (e.b, e.a)):
+        if isinstance(sh, BinOp) and sh.op == "<<" and isinstance(sh.b, Const) and sh.b.value == w:
+            a, b = _half_of(sh.a, w), _half_of(lo, w)
+            if a is not None and b is not None and a[1] == 1 and b[1] == 0 and a[0] == b[0] and \
+                    a[0].bits == e.bits and _droppable(a[0]):
+                return a[0]
+    return None
+
+
 def _no_bits(t: Expr, m: int) -> bool:
     """`t` has none of the bits of mask `m` set (provably)."""
     if isinstance(t, Const):
@@ -317,6 +345,10 @@ def _simp_node(e: Expr) -> Expr:
             kb = Const(k.value, 1)
             inner = Ite(e.cond, kb, x.a, 1) if k is e.a else Ite(e.cond, x.a, kb, 1)
             return Cast("zext", _simp_node(inner), e.bits)
+    if isinstance(e, BinOp) and e.op == "|":
+        whole = _halves_joined(e)
+        if whole is not None:
+            return whole
     if isinstance(e, BinOp) and e.op == "&" and isinstance(e.b, Const) and isinstance(e.a, BinOp) and \
             e.a.op in ("|", "^"):
         # (x & K | y) & M == y & M when K and M share no bits: a register merged lane by lane
@@ -1056,6 +1088,155 @@ def _const_loads(fn: IRFunction) -> bool:
     return _rewrite(fn, lambda e: transform(e, node))
 
 
+def _join_pairs(fn: IRFunction) -> bool:
+    """SSA: `zext(h) << 32 | zext(l)` where l and h are defined as the low and high halves of one
+    64-bit value W is W -- a value split into a register pair and put together again further on
+    (soft-float ARM's doubles in r0:r1)."""
+    defs = {s.dst: s.src for s in fn.stmts() if isinstance(s, Assign) and isinstance(s.dst, Var)}
+
+    def half(v, w):
+        if not (isinstance(v, Cast) and v.kind == "zext" and isinstance(v.a, Var) and v.a.bits == w):
+            return None
+        d = defs.get(v.a)
+        if isinstance(d, Cast) and d.kind == "low" and d.a.bits == 2 * w:
+            x = d.a
+            if isinstance(x, BinOp) and x.op == ">>u" and isinstance(x.b, Const) and x.b.value == w:
+                return x.a, 1
+            return x, 0
+        if isinstance(d, Extract) and d.lo == w and d.a.bits == 2 * w:
+            return d.a, 1
+        return None
+
+    def node(e):
+        if isinstance(e, BinOp) and e.op == "|" and e.bits in (64,):
+            w = e.bits // 2
+            for sh, lo in ((e.a, e.b), (e.b, e.a)):
+                if isinstance(sh, BinOp) and sh.op == "<<" and isinstance(sh.b, Const) and sh.b.value == w:
+                    a, b = half(sh.a, w), half(lo, w)
+                    if a is not None and b is not None and a[1] == 1 and b[1] == 0 and a[0] == b[0] and \
+                            isinstance(a[0], (Var, Const)):
+                        return a[0]
+        return e
+    changed = _rewrite(fn, lambda e: transform(e, node))
+    changed |= _join_word_loads(fn, defs)
+
+    def word(v):
+        d = defs.get(v) if isinstance(v, Var) else v
+        return _half_expr(d) if d is not None else None
+    return _join_half_stores(fn, word) or changed
+
+
+def _join_word_loads(fn: IRFunction, defs: dict) -> bool:
+    """`zext(hi) << 32 | zext(lo)` of two words side by side in memory (little-endian), read
+    directly or by variables defined in the same block with no store or call between them and the
+    statement: one 64-bit load."""
+    from .calls import _split_addr
+    from .ir import map_stmt
+    changed = False
+    for b in fn.blocks.values():
+        where = {s.dst: j for j, s in enumerate(b.stmts) if isinstance(s, Assign) and isinstance(s.dst, Var)}
+        barrier = [(j, s) for j, s in enumerate(b.stmts) if not isinstance(s, Assign)]
+        for j, st in enumerate(b.stmts):
+            def node(e):
+                if not (isinstance(e, BinOp) and e.op == "|" and e.bits == 64):
+                    return e
+                for sh, lo in ((e.a, e.b), (e.b, e.a)):
+                    if not (isinstance(sh, BinOp) and sh.op == "<<" and isinstance(sh.b, Const) and sh.b.value == 32):
+                        continue
+                    hl, ll = _zext_load(sh.a, 32, defs), _zext_load(lo, 32, defs)
+                    if hl is None or ll is None:
+                        continue
+                    bh, kh = _split_addr(hl.addr)
+                    if (bh, kh - 4) != _split_addr(ll.addr):
+                        continue
+                    starts = []
+                    for x in (sh.a.a, lo.a):
+                        if isinstance(x, Var):
+                            if x not in where or where[x] > j:
+                                break
+                            starts.append(where[x])
+                    else:
+                        base, k0 = _rooted(ll.addr, defs)
+
+                        def clobbers(t):        # (a store elsewhere off the same base cannot)
+                            if isinstance(t, Store):
+                                tb, tk = _rooted(t.dst, defs)
+                                return tb != base or tk < k0 + 8 and k0 < tk + t.src.bits // 8
+                            return True
+                        if not starts or not any(min(starts) < k < j and clobbers(t) for k, t in barrier):
+                            return Load(ll.addr, 64)
+                return e
+            before = stmt_exprs(st)
+            map_stmt(st, lambda e: transform(e, node))
+            changed = changed or any(a is not c for a, c in zip(stmt_exprs(st), before))
+    return changed
+
+
+def _rooted(addr, defs) -> tuple:
+    """(root, offset) of an address, through variables defined as `x + k` (`r1 = sp + 0x1c`)."""
+    from .calls import _split_addr
+    base, k = _split_addr(addr)
+    for _ in range(8):
+        d = defs.get(base) if isinstance(base, Var) else None
+        if d is None:
+            break
+        b2, k2 = _split_addr(d)
+        if b2 is d:
+            break
+        base, k = b2, k + k2
+    return base, k
+
+
+def _zext_load(e, w, defs):
+    """The w-bit Load `e` zero-extends (directly, or a variable defined as it), else None."""
+    if not (isinstance(e, Cast) and e.kind == "zext"):
+        return None
+    x = defs.get(e.a, e.a) if isinstance(e.a, Var) else e.a
+    return x if isinstance(x, Load) and x.bits == w else None
+
+
+def _half_expr(e):
+    """(W, 0) for `low32(W)`, (W, 1) for W's bits 32-63, of a 64-bit value W; else None."""
+    if isinstance(e, Cast) and e.kind == "low" and e.bits == 32 and e.a.bits == 64:
+        x = e.a
+        if isinstance(x, BinOp) and x.op == ">>u" and isinstance(x.b, Const) and x.b.value == 32:
+            return x.a, 1
+        return x, 0
+    if isinstance(e, Extract) and e.lo == 32 and e.bits == 32 and e.a.bits == 64:
+        return e.a, 1
+    return None
+
+
+def _join_half_stores(fn: IRFunction, half) -> bool:
+    """Two word stores side by side (little-endian) of the low and high halves of one 64-bit value:
+    one store of it (soft-float ARM keeps a double in a register pair)."""
+    from .calls import _split_addr
+    changed = False
+    for b in fn.blocks.values():
+        stmts = b.stmts
+        for j, s in enumerate(stmts):
+            if not (isinstance(s, Store) and s.src.bits == 32):
+                continue
+            h = half(s.src)
+            if h is None or h[1] != 0 or not isinstance(h[0], (Var, Const)):
+                continue
+            base, k = _split_addr(s.dst)
+            for j2 in range(j + 1, len(stmts)):
+                t = stmts[j2]
+                if isinstance(t, Store) and t.src.bits == 32 and _split_addr(t.dst) == (base, k + 4):
+                    h2 = half(t.src)
+                    if h2 is not None and h2 == (h[0], 1):
+                        s.src = h[0]
+                        stmts[j2] = None
+                        changed = True
+                    break
+                if not isinstance(t, (Assign, Store)) or isinstance(t, Store) or \
+                        any(isinstance(x, Load) for e in stmt_exprs(t) for x in walk(e)):
+                    break                               # (something between may read or write it)
+        b.stmts = [s for s in stmts if s is not None]
+    return changed
+
+
 def optimize(fn: IRFunction, arch: ArchInfo | None = None) -> IRFunction:
     """Run every pass to a fixpoint. Mutates and returns `fn` (expects SSA input)."""
     folded: dict = {}
@@ -1070,6 +1251,7 @@ def optimize(fn: IRFunction, arch: ArchInfo | None = None) -> IRFunction:
         if halves:
             changed |= _read_halves(fn)
             changed |= _join_halves(fn)
+            changed |= _join_pairs(fn)
         changed |= _fold_pass(fn, folded)
         changed |= _propagate(fn)
         changed |= _forward_loads(fn)
