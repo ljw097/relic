@@ -77,6 +77,12 @@ class Jump1:           # break | continue | goto
 
 
 @dataclass
+class SetFlag:         # `name = value;` -- a flag of goto elimination (gotoelim.py)
+    name: str
+    value: object
+
+
+@dataclass
 class Ret:
     stmt: Return
 
@@ -1003,6 +1009,8 @@ def _render(node, depth, out, gotos):
     elif isinstance(node, Ret):
         v = node.stmt.value
         out.append(f"{_ind(depth)}return{(' ' + fmt(v)) if v is not None else ''};")
+    elif isinstance(node, SetFlag):
+        out.append(f"{_ind(depth)}{node.name} = {fmt(node.value)};")
     elif isinstance(node, Jump1):
         if node.kind == "goto":
             out.append(f"{_ind(depth)}goto loc_{node.addr:x};")

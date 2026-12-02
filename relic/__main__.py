@@ -53,6 +53,9 @@ def _parser() -> argparse.ArgumentParser:
         s.add_argument("--no-sigs", action="store_true", help="name no functions by library signatures")
         s.add_argument("--no-auto-names", action="store_true",
                        help="show generated names (sub_XXXX, v1, a1) instead of names suggested from the code")
+        s.add_argument("--gotos", choices=("readable", "all", "keep"), default=None,
+                       help="gotos structuring leaves: replaced by flags where the code stays readable "
+                            "(default), everywhere, or kept")
         return s
 
     add("info", "file headers, sections and libraries")
@@ -167,6 +170,7 @@ def _analyze(args):
     an = Analysis(b)
     an.sig_paths = [] if getattr(args, "no_sigs", False) else getattr(args, "sigs", None)
     an.auto_names = not getattr(args, "no_auto_names", False)
+    an.goto_elim = getattr(args, "gotos", None) or Analysis.GOTO_ELIM
     an.run()
     if an.project_error:
         print(f"relic: warning: {an.project_error}", file=sys.stderr)

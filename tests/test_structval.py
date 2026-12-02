@@ -357,6 +357,7 @@ _PROGRAMS = {
     "structval_floats": ["addf", "dotf", "scl", "lenz", "mkfi", "usefi", "main"],
 }
 _O32 = ["swap", "tsum", "mk", "late", "grow", "main"]
+_DWORDS = ["add", "norm", "make", "total", "late", "mid", "main"]
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2", "O3"])
@@ -386,7 +387,7 @@ def _cross_roundtrip(cc: str, run: list[str], opt: str, prog: str, tmp_path, fla
     with open(hdr) as fp:
         header = fp.read()
     an.import_header(header)
-    funcs = _PROGRAMS.get(prog) or _O32
+    funcs = _PROGRAMS.get(prog) or {"structval_o32": _O32, "structval_dwords": _DWORDS}[prog]
     code = {f: decompile(an, an.function_by_name(f)).text for f in funcs}
     body = [re.sub(r"(?ms)^struct \w+ \{.*?^\};\n\n?", "", code[f]) for f in funcs]
     re_c = tmp_path / "re.c"
@@ -502,3 +503,35 @@ def test_cross_mips_o32_integer_structs(opt, tmp_path):
     assert next(ln for ln in code["late"].splitlines() if "late(" in ln) == \
         "int late(int a1, int a2, int a3, struct pair a4, struct tri a5)"
     assert next(ln for ln in code["grow"].splitlines() if "grow(" in ln) == "struct big grow(struct big a1, int a2)"
+
+
+def _ppc(cc: str, qemu: str, sysroot: str):
+    path, q = shutil.which(cc), shutil.which(qemu)
+    if path is None or q is None or not os.path.isdir(sysroot):
+        pytest.skip(f"needs {cc} and {qemu}")
+    return path, [q, "-L", sysroot]
+
+
+@pytest.mark.parametrize("opt,prog", [(o, p) for o in ("O0", "O1", "O2") for p in ("structval", "structval_packed")]
+                         + [("O0", "structval2"), ("O1", "structval2"), ("O1", "structval_floats"),
+                            ("O2", "structval_floats")])
+def test_cross_ppc32_recompiles(opt, prog, tmp_path):
+    """32-bit PowerPC SVR4: a struct argument is a pointer to the caller's copy, a struct result
+    goes through r3; a float argument in an FPR is in double form. (The other levels of
+    structval2 / structval_floats copy doubles a word at a time through the stack, which the
+    frame does not follow yet.)"""
+    cc, run = _ppc("powerpc-linux-gnu-gcc", "qemu-ppc", "/usr/powerpc-linux-gnu")
+    code = _cross_roundtrip(cc, run, opt, prog, tmp_path)
+    if prog == "structval":
+        assert next(ln for ln in code["scale"].splitlines() if "scale(" in ln) == "double scale(struct mix a1, int a2)"
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+def test_cross_ppc64_big_endian_recompiles(opt, tmp_path):
+    """Big-endian PowerPC64 (ELFv1), structs of 8-byte fields: doubleword positions in r3-r10
+    and on the stack past a 48-byte frame header, doubles of a struct in GPRs, every struct
+    result through r3; gcc -O0 copies with VSX `lxvd2x` / `stxvd2x`."""
+    cc, run = _ppc("powerpc64-linux-gnu-gcc", "qemu-ppc64", "/usr/powerpc64-linux-gnu")
+    code = _cross_roundtrip(cc, run, opt, "structval_dwords", tmp_path)
+    assert next(ln for ln in code["late"].splitlines() if "late(" in ln) == \
+        "long late(long a1, long a2, long a3, long a4, long a5, struct pt a6, struct big a7)"

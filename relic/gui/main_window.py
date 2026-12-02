@@ -559,6 +559,11 @@ class MainWindow(QMainWindow):
         self.auto_names_act.setChecked(self.auto_names_on())
         self.auto_names_act.setToolTip("Name stripped functions and decompiler variables from what the code "
                                        "does (assert() and log messages, xmalloc, fd, len, i...)")
+        self.all_gotos_act = act(m, "Remove every &goto", None, self.set_all_gotos, False)
+        self.all_gotos_act.setCheckable(True)
+        self.all_gotos_act.setChecked(self.all_gotos_on())
+        self.all_gotos_act.setToolTip("Replace every goto the structurer leaves by flag variables, even where "
+                                      "that nests the code much deeper (off: only where it stays readable)")
         act(m, "Zoom &in", ("Ctrl+=", "Ctrl++"), lambda: self.set_appearance(size=font_size() + 1), False)
         act(m, "Zoom &out", "Ctrl+-", lambda: self.set_appearance(size=font_size() - 1), False)
         act(m, "&Reset zoom", "Ctrl+0", lambda: self.set_appearance(size=DEFAULT_FONT_SIZE), False)
@@ -774,6 +779,8 @@ class MainWindow(QMainWindow):
         self.an = an
         if an.auto_names != self.auto_names_on():
             an.set_auto_names(self.auto_names_on())
+        if an.goto_elim != "keep":
+            an.goto_elim = "all" if self.all_gotos_on() else "readable"
         from ..scripting import namespace
         self.pyconsole.set_namespace(namespace(an, self))
         self.back.clear()
@@ -1610,6 +1617,18 @@ class MainWindow(QMainWindow):
         # (until the menu sets it: RELIC_AUTO_NAMES, as on the command line)
         default = "true" if Analysis.AUTO_NAMES else "false"
         return str(self.settings().value("auto_names", default)).lower() != "false"
+
+    def all_gotos_on(self) -> bool:
+        return str(self.settings().value("all_gotos", "false")).lower() == "true"
+
+    def set_all_gotos(self, on: bool):
+        """View > Remove every goto: flags instead of every goto, or only where the code stays
+        readable."""
+        self.settings().setValue("all_gotos", "true" if on else "false")
+        if self.an is None:
+            return
+        self.an.goto_elim = "all" if on else "readable"
+        self.decomp.invalidate(reload=self.tabs.currentIndex() == self.TAB_DECOMP)
 
     def set_auto_names(self, on: bool):
         """View > Automatic names: suggested names for stripped functions and variables, or the

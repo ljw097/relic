@@ -12,7 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .arch import ArchInfo, arch_for
@@ -46,6 +46,7 @@ class Prepared:
     # a prototype with structs by value (aggabi.Plan), and the variable each location is here
     agg: object = None
     agg_vars: dict | None = None
+    flags: list = field(default_factory=list)     # goto elimination's flags (gotoelim.py)
 
 
 # functions prepared for another one's struct scan (structs._scan_function), kept for their own
@@ -114,8 +115,15 @@ def prepare(an: "Analysis", func: "Function") -> Prepared:
     tree = st.run()
     from .chains import switchify
     tree = switchify(tree, frozenset(st.gotos))     # compare chains on one value -> switch
-    return Prepared(fn, arch, frame, params, rets, tree, st.gotos, w, fret is not None, frozenset(st.hidden),
-                    agg, agg_vars)
+    # the gotos left: flags instead (Analysis.goto_elim: "readable" where that does not nest the
+    # code much deeper, "all", or "keep")
+    from .gotoelim import MAX_DEEPER, eliminate_gotos
+    mode = getattr(an, "goto_elim", "readable")
+    gotos, flags = st.gotos, []
+    if mode != "keep":
+        tree, gotos, flags = eliminate_gotos(tree, st.gotos, None if mode == "all" else MAX_DEEPER)
+    return Prepared(fn, arch, frame, params, rets, tree, gotos, w, fret is not None, frozenset(st.hidden),
+                    agg, agg_vars, flags)
 
 
 def _agg_vars(arch: ArchInfo, frame: Frame, agg) -> dict:

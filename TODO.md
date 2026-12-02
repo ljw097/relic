@@ -30,17 +30,27 @@ tar의 `main`은 20초 동안 158개 함수를 준비합니다.
 ## P1 — 디컴파일러 출력
 
 - [ ] **goto 줄이기.** 처음 잰 기준선은 true 153, cat 375, gzip 911, grep 1861이었고, 1.0.0 기준으로 true 148,
-  cat 195, gzip 364, grep 1091입니다. 남은 것은 대부분 큰 상태 기계 함수(gnulib `quotearg`, gzip의
-  deflate/inflate)에 몰려 있습니다. 지금 방식(패턴 매칭 + 복제)으로는 한계가 보여서 조건 기반 구조화(DREAM
-  계열)를 검토하려고 합니다. 구조화를 건드리는 변경은 무작위 CFG 테스트
-  (`test_random_cfgs_run_like_the_cfg`, `test_emitted_c_runs_like_the_cfg`)를 반드시 통과해야 합니다.
+  cat 195, gzip 364, grep 1091입니다. 1.9에서 구조화가 남긴 goto를 플래그 변수로 옮기는 Erosa–Hendren 방식
+  제거(`decompiler/gotoelim.py`)를 넣었습니다. 기본값은 함수가 원래보다 6단계 넘게 깊어지지 않는 만큼만 없애서
+  cat 163, gzip 228, grep 645이고, `--gotos all`이면 0입니다. 다만 큰 상태 기계(gnulib `quotearg`)는 뒤로 가는
+  goto마다 `do ... while`이 하나씩 겹쳐 20단계 넘게 깊어집니다. 남은 goto를 줄이려면 같은 영역으로 돌아가는 goto들을
+  루프 하나와 상태 변수로 묶거나(디스패처), 조건 기반 구조화(DREAM 계열)로 처음부터 덜 남겨야 합니다. 구조화를
+  건드리는 변경은 무작위 CFG 테스트(`test_random_cfgs_run_like_the_cfg`, `test_emitted_c_runs_like_the_cfg`,
+  `test_goto_elimination_runs_like_the_cfg`)를 반드시 통과해야 합니다.
 - [ ] **구조체 값 전달, 남은 것.** x86-64(System V, Win64), AArch64, 32비트 ARM(하드 플로트), RISC-V 64,
-  PowerPC64 ELFv2(리틀 엔디언), MIPS o32·n64(정수 필드)는 됩니다(`decompiler/aggabi.py`). float 둘이 SSE 레지스터
-  하나에 들어가는 구조체는 C 작성기가 32비트 lane을 따라가서 읽습니다(`emit.lane_of`). 남은 것은 32비트 PowerPC,
-  빅 엔디언 PowerPC64, RV32, 소프트 플로트 ARM, MIPS의 실수(MIPS는 부동소수점 자체를 아직 모델링하지 않음)와
-  빅 엔디언 MIPS에서 4바이트보다 작은 필드, PowerPC의 float HFA(gcc가 VSX `xscvspdpn`으로 변환하는데 lifter가
-  아직 모름)입니다. -O0에서 레지스터를 지역 변수로 옮긴 뒤 반씩 읽는 코드는 올바르지만 필드 이름 대신
-  `((int *)&var_20)[1]`로 보입니다.
+  PowerPC 32(SVR4)·64(ELFv2 리틀 엔디언, ELFv1 빅 엔디언은 8바이트 필드), MIPS o32·n64(정수 필드)는 됩니다
+  (`decompiler/aggabi.py`). float 둘이 SSE 레지스터 하나에 들어가는 구조체는 C 작성기가 32비트 lane을 따라가서
+  읽습니다(`emit.lane_of`). 남은 것:
+  - 소프트 플로트 ARM: 정수 구조체는 되지만, 소프트 플로트 실수 연산 자체(`__aeabi_dmul`, `__adddf3` 같은 libgcc
+    도우미)를 아직 실수 연산으로 읽지 못하고, `r0:r1`로 오가는 `double` 매개변수·결과를 하나로 보지 못합니다
+    (`double` 결과의 위쪽 절반이 사라짐). Cortex-M 펌웨어에 흔해서 먼저 할 일입니다.
+  - RV32: 이 환경에 RV32 libc가 없어 qemu로 확인할 수 없었습니다.
+  - MIPS의 실수(부동소수점 자체를 아직 모델링하지 않음), 빅 엔디언(MIPS, PowerPC64)에서 8바이트보다 작은 필드,
+    PowerPC의 float HFA(gcc가 VSX `xscvspdpn`으로 변환하는데 lifter가 아직 모름).
+  - 32비트 PowerPC에서 `double`을 스택에 4바이트씩 나눠 옮기는 코드(-O2 structval2, -O0 structval_floats)는 프레임
+    분석이 두 반쪽을 한 변수로 보지 못해 틀립니다.
+  - -O0에서 레지스터를 지역 변수로 옮긴 뒤 반씩 읽는 코드는 올바르지만 필드 이름 대신 `((int *)&var_20)[1]`로
+    보입니다.
 
 
 ## P1 — 분석
@@ -74,5 +84,5 @@ README의 진행률 표는 영역마다 "IDA가 하는 일 중 Relic이 비슷�
 - **디버거.** 로컬, gdbserver, qemu-user, 붙기·떼기, 스레드, 모듈, 시그널, 명령 추적, 힙 뷰, Windows 프로그램(wine).
 - **프로젝트·협업.** 프로젝트 파일(IDB에 해당), 스냅숏, 버전 기록(IDA Teams), 병합, Lumina 방식 함수 정보 공유.
 
-100%가 아닌 영역은 타입 시스템(98%, 구조체 값 전달에서 위에 적은 ABI가 남음)과 디컴파일러(65%)입니다. 디컴파일러는 goto와
+100%가 아닌 영역은 타입 시스템(99%, 구조체 값 전달에서 위에 적은 ABI가 남음)과 디컴파일러(70%)입니다. 디컴파일러는 goto와
 속도 말고도 Hex-Rays에 견주면 손볼 데가 많아서, 이 숫자는 가장 보수적으로 잡았습니다.
