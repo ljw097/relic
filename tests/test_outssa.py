@@ -125,3 +125,25 @@ def test_socket_kept_in_one_variable(libcalls_O1):
     m = re.search(r"(\w+) = socket\(", text)
     assert m and _decl_count(text) == 2, text           # the address and the socket
     assert f"listen({m[1]}, 5)" in text and f"return {m[1]};" in text, text
+
+
+def test_call_result_folded_where_its_name_has_several_definitions():
+    """After coalescing one temporary can be set on two paths (`_v1 = strcmp(...)` on each), each
+    definition read once right after: each call goes into its use, while a definition whose
+    value is read again later stays."""
+    from relic.decompiler.cleanup import inline_single_use
+    from relic.decompiler.ir import Call, CallStmt
+    t1, t2, r = Var("_v1", 0, 64), Var("_v2", 0, 64), Var("_v9", 0, 64)
+
+    def call(addr, f):
+        return CallStmt(addr, Call(Const(f, 64), (), 64), defs=[("rax", t1)])
+    b0 = IRBlock(0, [Branch(0, BinOp("==", Var("rdi", 0, 64), Const(0, 64), 1), 1, 2)], [1, 2], [])
+    b1 = IRBlock(1, [call(1, 0x100), Assign(1, t2, BinOp("+", t1, Const(1, 64), 64)), Jump(1, 3)], [3], [0])
+    b2 = IRBlock(2, [call(2, 0x200), Assign(2, t2, BinOp("+", t1, Const(2, 64), 64)),
+                     Assign(2, r, t1), Jump(2, 3)], [3], [0])
+    b3 = IRBlock(3, [Return(3, BinOp("+", t2, r, 64))], [], [1, 2])
+    fn = IRFunction(0, "f", {0: b0, 1: b1, 2: b2, 3: b3})
+    inline_single_use(fn)
+    assert not any(isinstance(s, CallStmt) for s in fn.blocks[1].stmts), fn      # folded into `_v2 = f() + 1`
+    assert isinstance(fn.blocks[1].stmts[0], Assign) and isinstance(fn.blocks[1].stmts[0].src, BinOp)
+    assert isinstance(fn.blocks[2].stmts[0], CallStmt), fn                      # read twice: kept
