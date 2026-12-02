@@ -198,6 +198,7 @@ class Disassembler:
     def __init__(self, binary: Binary):
         self.bin = binary
         self.arch = binary.arch
+        self.mips_fcc: dict[int, int] = {}      # address -> condition flag of a c.cond capstone cannot show
         from .extend import PROCESSORS
         self.custom = PROCESSORS.get(binary.arch)       # a plugin's processor module (relic.extend)
         self.md = capstone_for(binary.arch, binary.endian) if self.custom is None else None
@@ -287,9 +288,33 @@ class Disassembler:
                 first = i
             if i is not None and i.kind in (JMP, RET):
                 break                              # what follows may be data or padding
+        if first is None and self.arch in ("mips", "mips64"):
+            first = self._mips_fcc_compare(addr)
         if first is None:
             self._cache[addr] = None
         return first
+
+    def _mips_fcc_compare(self, addr: int) -> Insn | None:
+        """`c.lt.d $fcc6, $f13, $f12`: capstone 5 decodes a floating-point compare only into
+        condition flag 0. Decoded with the flag number cleared; the real one is kept in
+        `mips_fcc` (and in the text)."""
+        raw = self.bin.read(addr, 4)
+        if raw is None or len(raw) < 4:
+            return None
+        w = int.from_bytes(raw, "big" if self.bin.endian == "big" else "little")
+        cc = (w >> 8) & 7
+        if w >> 26 != 0x11 or (w >> 21) & 0x1F not in (16, 17) or (w >> 4) & 0xF != 3 or not cc:
+            return None
+        bare = (w & ~(7 << 8)).to_bytes(4, "big" if self.bin.endian == "big" else "little")
+        c = next(iter(self.md.disasm(bare, addr, 1)), None)
+        if c is None:
+            return None
+        i = self._convert(c)
+        i.raw = raw
+        i.op_str = f"$fcc{cc}, {i.op_str}"
+        self.mips_fcc[addr] = cc
+        self._cache[addr] = i
+        return i
 
     def _it_block(self, it: Insn) -> Insn:
         """Thumb `it`: capstone only applies its conditions within one decode run, so decode the

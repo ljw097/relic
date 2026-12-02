@@ -31,7 +31,8 @@ def _c(an, name):
                                         "floats_a64_O2",
                                         "floats_arm_O0", "floats_arm_O2", "floats_thumb_O2", "floats_rv64_O0",
                                         "floats_rv64_O2", "floats_rv32_O0", "floats_rv32_O2", "floats_ppc_O0",
-                                        "floats_ppc_O2", "floats_ppc64_O0", "floats_ppc64_O2"])
+                                        "floats_ppc_O2", "floats_ppc64_O0", "floats_ppc64_O2", "floats_mips64_O0",
+                                        "floats_mips64_O2"])
 def an(request):
     return request.param, analyze(request.getfixturevalue(request.param))
 
@@ -53,11 +54,11 @@ def test_signatures(an):
     assert sig["avg"].startswith("double avg(int *a1, int a2)"), sig
     # RV64 passes an int sign-extended: one only compared and used as an index compiles exactly
     # like a long
-    n_ = "(int|int64_t)" if a.bin.arch == "riscv64" else "int"
+    n_ = "(int|int64_t)" if a.bin.arch in ("riscv64", "mips64") else "int"
     assert re.fullmatch(rf"int count_above\(double \*a1, {n_} a2, double a3\)", sig["count_above"]), sig
     assert re.fullmatch(rf"double sum_f\(float \*a1, {n_} a2\)", sig["sum_f"]), sig
     # integer parameters first, then the float ones (the registers do not say how C interleaved them)
-    if a.bin.arch == "ppc64":                    # ELFv2 places arguments by position: the C order
+    if a.bin.arch in ("ppc64", "mips64"):        # ELFv2 and n64 place arguments by position: the C order
         assert re.fullmatch(rf"double mix\((int|int64_t) a1, double a2, {f_} a3, {long_} a4\)", sig["mix"]), sig
     elif a.bin.arch == "x86":                    # cdecl: every argument on the stack, in C order
         assert sig["mix"] == "double mix(int a1, double a2, float a3, int a4)", sig
@@ -116,7 +117,7 @@ def test_call_arguments_and_results(an):
     text = _c(a, "main")
     assert "poly(2.0)" in text or re.search(r"poly\(v\d+\)", text), text
     assert "scale(2.0f, 3.0f)" in text, text
-    mix = r"mix\(3, 1\.5, 0\.25f?, 10\)" if a.bin.arch in ("ppc64", "x86") else \
+    mix = r"mix\(3, 1\.5, 0\.25f?, 10\)" if a.bin.arch in ("ppc64", "x86", "mips64") else \
         r"mix\(3, 10, 1\.5, 0\.25f?\)" if a.bin.arch == "ppc" else r"mix\(3, 10, 1\.5, 0\.25f\)"
     assert re.search(mix, text), text
     assert "to_long(3.7)" in text, text
@@ -202,7 +203,8 @@ def test_recompiled_pseudocode_matches(an, tmp_path):
     run = []
     cross = {"a64": ("aarch64-linux-gnu-gcc", "qemu-aarch64"), "arm": ("arm-linux-gnueabihf-gcc", "qemu-arm"),
              "thumb": ("arm-linux-gnueabihf-gcc", "qemu-arm"), "rv64": ("riscv64-linux-gnu-gcc", "qemu-riscv64"),
-             "ppc": ("powerpc-linux-gnu-gcc", "qemu-ppc"), "ppc64": ("powerpc64le-linux-gnu-gcc", "qemu-ppc64le")}
+             "ppc": ("powerpc-linux-gnu-gcc", "qemu-ppc"), "ppc64": ("powerpc64le-linux-gnu-gcc", "qemu-ppc64le"),
+             "mips64": ("mips64el-linux-gnuabi64-gcc", "qemu-mips64el"), "mipsbe": ("mips-linux-gnu-gcc", "qemu-mips")}
     kind = next((k for k in cross if f"_{k}_" in name), None)
     if kind is not None:
         cc, qemu = (shutil.which(t) for t in cross[kind])
@@ -326,6 +328,9 @@ def test_optimisation_preserves_meaning(an, fname):
             if a.bin.arch.startswith("ppc"):        # f1, f2, ...: a float too in its double form
                 m.regs[f"f{k + 1}"] = from_float(v, 64)
                 continue
+            if a.bin.arch.startswith("mips"):       # n64: f12 + k; o32: f12, f14
+                m.regs[f"f{12 + k * (2 if a.bin.bits == 32 else 1)}"] = bits
+                continue
             m.regs[{"arm64": f"v{k}", "riscv64": f"fa{k}", "riscv32": f"fa{k}"}.get(a.bin.arch, f"xmm{k}")] = bits
         it = Interpreter(fn, m)
         it.run()
@@ -341,3 +346,24 @@ def test_optimisation_preserves_meaning(an, fname):
             from relic.decompiler.fp import to_float
             w = 32 if fname == "scale" else 64
             assert math.isnan(to_float(r1, w)) and math.isnan(to_float(r2, w)), (fname, args, r1, r2)
+
+
+@pytest.mark.parametrize("variant", ["floats_mipsbe_O0", "floats_mipsbe_O2"])
+def test_mips_o32_leading_float_arguments(request, variant):
+    """MIPS o32 (big-endian, -mfpxx): the first two arguments in f12 / f14 while they are floats, a
+    double built with mtc1 + mthc1, the result in f0, comparisons into an FP condition flag. (A
+    float after an integer argument travels in a0-a3 or on the stack: not recovered yet.)"""
+    a = analyze(request.getfixturevalue(variant))
+    sig = {f: _c(a, f).splitlines()[0] for f in ("poly", "scale", "cmpd", "narrow", "hyp", "is_equal", "avg")}
+    assert sig["poly"] == "double poly(double a1)", sig
+    assert sig["scale"] == "float scale(float a1, float a2)", sig
+    assert sig["cmpd"] == "int cmpd(double a1, double a2)", sig
+    assert sig["narrow"] == "float narrow(double a1)", sig
+    assert sig["hyp"] == "double hyp(double a1, double a2)" and "sqrt(" in _c(a, "hyp"), sig
+    assert "a1 == a2" in _c(a, "is_equal"), _c(a, "is_equal")
+    if variant.endswith("O2"):
+        assert sig["avg"] == "double avg(int *a1, int a2)", sig
+        assert _c(a, "poly") == ("double poly(double a1)\n{\n    return a1 * 3.0 * a1 - (a1 + a1) + 0.5;\n}"), \
+            _c(a, "poly")
+    for f in ("poly", "scale", "cmpd", "narrow", "hyp", "is_equal"):
+        assert "__asm" not in _c(a, f) and "union" not in _c(a, f), _c(a, f)

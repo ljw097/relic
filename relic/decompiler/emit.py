@@ -1845,6 +1845,14 @@ class CWriter:
         bits read as one, else through a union (`((union { uint64_t u; double f; }){ x }).f`)."""
         if is_float_expr(e) or self._lv_float(e):
             return self.fexpr(e, 0, w)
+        if isinstance(e, BinOp) and e.bits == w and isinstance(e.b, Const) and \
+                (e.op == "^" and e.b.value == 1 << (w - 1) or e.op == "&" and e.b.value == (1 << (w - 1)) - 1):
+            # the sign bit flipped / cleared (-O0's integer `xor` / `and` of a float's bits)
+            inner = self._as_float(e.a, w)
+            if e.op == "^":
+                return f"-{inner}" if inner[:1].isalnum() or inner[:1] in "(*" and not inner.startswith("-") \
+                    else f"-({inner})"
+            return f"{'fabs' if w == 64 else 'fabsf'}({inner})"
         f = self._agg_lane(e, w, True) if w in (32, 64) else None
         if f is not None:
             return f

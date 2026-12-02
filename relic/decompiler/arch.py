@@ -86,9 +86,11 @@ ARM_VFP = ArchInfo(
 _MIPS_ARGS = ("a0", "a1", "a2", "a3")
 MIPS_O32 = ArchInfo(
     "mips-o32", 32, "sp", "v0",
-    call_reads=(*_MIPS_ARGS, "sp"),
-    # at, v0-v1, a0-a3, t0-t9 and hi/lo are caller-saved; a call also overwrites ra
-    call_clobbers=("at", "v0", "v1", *_MIPS_ARGS, *(f"t{k}" for k in range(10)), "ra", "hi", "lo"),
+    call_reads=(*_MIPS_ARGS, "sp", "f12", "f14"),
+    # at, v0-v1, a0-a3, t0-t9 and hi/lo are caller-saved; a call also overwrites ra; f0-f19 and the
+    # FP condition flags too (f20-f31 are callee-saved)
+    call_clobbers=("at", "v0", "v1", *_MIPS_ARGS, *(f"t{k}" for k in range(10)), "ra", "hi", "lo",
+                   *(f"f{k}" for k in range(20)), *(f"fcc{k}" for k in range(8))),
     syscall_reads=("v0", *_MIPS_ARGS),
     syscall_clobbers=("v0", "a3"),
 )
@@ -97,9 +99,11 @@ MIPS_O32 = ArchInfo(
 _N64_ARGS = tuple(f"a{k}" for k in range(8))
 MIPS_N64 = ArchInfo(
     "mips-n64", 64, "sp", "v0",
-    call_reads=(*_N64_ARGS, "sp"),
-    # n64: at, v0-v1, a0-a7, t0-t3, t8-t9 and hi/lo are caller-saved (gp is callee-saved)
-    call_clobbers=("at", "v0", "v1", *_N64_ARGS, "t0", "t1", "t2", "t3", "t8", "t9", "ra", "hi", "lo"),
+    call_reads=(*_N64_ARGS, "sp", *(f"f{k}" for k in range(12, 20))),
+    # n64: at, v0-v1, a0-a7, t0-t3, t8-t9, hi/lo, f0-f23 and the FP condition flags are
+    # caller-saved (gp and f24-f31 are callee-saved)
+    call_clobbers=("at", "v0", "v1", *_N64_ARGS, "t0", "t1", "t2", "t3", "t8", "t9", "ra", "hi", "lo",
+                   *(f"f{k}" for k in range(24)), *(f"fcc{k}" for k in range(8))),
     syscall_reads=("v0", *_N64_ARGS[:6]),
     syscall_clobbers=("v0", "a3"),
 )

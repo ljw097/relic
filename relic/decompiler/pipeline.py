@@ -218,6 +218,10 @@ def _params(an: "Analysis", func: "Function", frame: Frame, arch: ArchInfo) -> l
         ints = [r for r in ints if r in real or not any(h for h in halves if int_arg_regs(arch).index(h) >
                                                           int_arg_regs(arch).index(r))]
     fpl = fp_params(an, arch, func.addr)
+    if arch.name == "mips-n64" and fpl:
+        # (n64: argument k is a(k) or f(12 + k): where a float is, there is no integer)
+        taken = {f"a{int(r[1:]) - 12}" for r, _ in fpl}
+        ints = [r for r in ints if r not in taken]
     fints = [r.split(":")[0] for r in fints]          # (RV32: a pair is named after its low register)
     m = objc_method(an.name(func.addr) or "")
     if m is not None and not fpl:
@@ -279,14 +283,17 @@ def _simplify(an: "Analysis", fn: IRFunction, arch: ArchInfo, agg=None):
                         _type_bits(an.resolve_type(p.ctype).strip(), arch.bits) != 32}
     narrow(fn, sext_params=set(sext_params))
     _redundant_masks(fn)                    # (narrowing leaves `(int)c & 0xff` of a loaded byte)
-    if arch.name.startswith("riscv"):
+    if arch.name.startswith(("riscv", "mips")):
         propagate_ro_loads(an, fn)          # `fld` of a constant into a register used several times
     fold_float_constants(an, fn)
-    if arch.name == "x86-cdecl":
+    if arch.name == "x86-cdecl" or arch.name.startswith("mips"):
         from .cleanup import drop_dead_locals, forward_local_constants
-        if forward_local_constants(fn):         # x87 code keeps the constants of a call sequence in the frame
+        # x87 code keeps the constants of a call sequence in the frame (MIPS: the floats a call
+        # sequence needs more of than it has registers for)
+        if forward_local_constants(fn, an):
             drop_dead_locals(fn)
             _dce(fn)
+            fold_float_constants(an, fn)    # (a read-only constant forwarded: a literal now)
     _fold_pass(fn)          # (`low8(x) & 0 | ...` of a `setne` reads x once: then it can be inlined)
     inline_single_use(fn)
     if arch.name == "x86-cdecl":
