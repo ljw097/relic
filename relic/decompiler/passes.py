@@ -1261,7 +1261,7 @@ def _join_half_stores(fn: IRFunction, half) -> bool:
             if not (isinstance(s, Store) and s.src.bits == 32):
                 continue
             h = half(s.src)
-            if h is None or h[1] != 0 or not isinstance(h[0], (Var, Const)):
+            if h is None or h[1] != 0 or not (isinstance(h[0], (Var, Const)) or _movable(h[0])):
                 continue
             base, k = _split_addr(s.dst)
             for j2 in range(j + 1, len(stmts)):
@@ -1284,7 +1284,7 @@ def optimize(fn: IRFunction, arch: ArchInfo | None = None) -> IRFunction:
     """Run every pass to a fixpoint. Mutates and returns `fn` (expects SSA input)."""
     folded: dict = {}
     conds: dict = {}
-    halves = arch is not None and arch.name.startswith("arm-aapcs")
+    halves = arch is not None and arch.name.startswith(("arm-aapcs", "riscv32"))     # (doubles in two words)
     words = arch is not None and arch.name.startswith("riscv32")
     if arch is not None and arch.name.startswith("ppc"):
         _rewrite(fn, lambda e: transform(e, _plain_single))

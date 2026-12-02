@@ -779,6 +779,8 @@ def inline_single_use(fn: IRFunction) -> bool:
                         break
                     if any(getattr(d, "name", None) in names for d in stmt_defs(t)):
                         break
+                    if mem and any(isinstance(d, StackVar) for d in stmt_defs(t)):
+                        break       # (a local is memory too: `[&var_118 + 4]` reads its bytes)
                 if target is not None and several:
                     # (one of several definitions of the name: this one's only read is the target,
                     # and nothing reads the name after it before it is set again)

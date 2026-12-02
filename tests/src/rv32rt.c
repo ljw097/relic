@@ -1,6 +1,7 @@
 /* Just enough of a C library to run the RV32 test programs under qemu-riscv32: the RV64 cross
-   compiler ships no RV32 libc. Output through write(2); %s %d %ld %u %x in formats (what the
-   programs print), the rest of a format copied as is; lines of input through read(2). Build with
+   compiler ships no RV32 libc. Output through write(2); %s %d %ld %u %x %zu in formats, %f and %g
+   plainly (6 digits, no rounding: the program and its pseudocode only have to print the same),
+   the rest of a format copied as is; lines of input through read(2). Build with
    -fno-math-errno, so that the math functions below are the instructions. */
 #include <stdarg.h>
 #include <stddef.h>
@@ -80,8 +81,19 @@ static int vfmt(const char *f, va_list ap)
     for (; *f; f++) {
         if (*f != '%') { out(f, 1); continue; }
         f++;
-        while (*f == 'l') f++;
-        if (*f == 's') { const char *s = va_arg(ap, const char *); out(s, strlen(s)); }
+        while (*f == 'l' || *f == 'z') f++;
+        if (*f == 'f' || *f == 'g') {
+            /* (no rounding to the last digit, no exponent form: what matters is that the
+               program and its pseudocode print the same) */
+            double v = va_arg(ap, double);
+            if (v < 0) { out("-", 1); v = -v; }
+            unsigned long whole = (unsigned long)v;
+            num(whole, 0, 10);
+            out(".", 1);
+            double frac = v - (double)whole;
+            for (int k = 0; k < 6; k++) { frac *= 10; int d = (int)frac; char c = '0' + d; out(&c, 1); frac -= d; }
+        }
+        else if (*f == 's') { const char *s = va_arg(ap, const char *); out(s, strlen(s)); }
         else if (*f == 'd') { long v = va_arg(ap, long); num(v < 0 ? -(unsigned long)v : (unsigned long)v, v < 0, 10); }
         else if (*f == 'u') num(va_arg(ap, unsigned long), 0, 10);
         else if (*f == 'x') num(va_arg(ap, unsigned long), 0, 16);

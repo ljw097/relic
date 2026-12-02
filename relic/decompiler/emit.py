@@ -1638,7 +1638,8 @@ class CWriter:
                 return f"({t})({int_type(e.a.bits, True)}){self.expr(inner, PREC_UNARY)}", PREC_UNARY
             return f"({t}){self.expr(e.a, PREC_UNARY)}", PREC_UNARY
         if isinstance(e, Extract):
-            inner = self.expr(e.a, 11)
+            fa = self._float_operand(e.a)       # (the high word of a double: its bits shifted)
+            inner = self.expr(fa if fa is not None else e.a, 11)
             return f"({int_type(e.bits, True)})({inner} >> {e.lo})", PREC_UNARY
         if isinstance(e, Ite) and e.bits == 1 and (isinstance(e.a, Const) or isinstance(e.b, Const)):
             from .passes import bool_ite
