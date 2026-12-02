@@ -875,6 +875,12 @@ class CWriter:
                             a = a.args[0]
                         if isinstance(a, StackAddr) and t.startswith("struct ") and t.count("*") == 1:
                             name = t[7:].replace("*", "").strip()
+                            if a.offset in conflicts:
+                                continue
+                            if a.offset in self.stack_structs and self.stack_structs[a.offset][0] != name:
+                                del self.stack_structs[a.offset]     # (a place reused for structs of
+                                conflicts.add(a.offset)              # several types: its bytes)
+                                continue
                             entry = self.an.struct_names.get(name)
                             m = re.search(r"(\d+) bytes", (entry or {}).get("decl", [""])[0]) if entry else None
                             if m:
@@ -2349,11 +2355,17 @@ class CWriter:
             root, piece = agg
             at = f"&{self.vname(root)}" if not piece.off else f"((char *)&{self.vname(root)} + {piece.off})"
             return f"{lhs} = *({float_ctype(dst.bits)} *){at};"
-        if dst_f and isinstance(bare, (Var, StackVar)) and bare.bits == dst.bits and not self._lv_float(bare):
+        int_field = agg is not None and agg[1].field is not None and not agg[1].float and \
+            agg[1].ctype not in ("float", "double")
+        if dst_f and isinstance(bare, (Var, StackVar)) and bare.bits == dst.bits and \
+                (not self._lv_float(bare) or int_field):
             t = self.types.get(bare.name)
             if t is not None and (t.ptr or t.base.startswith("struct ")):
                 return None
-            if agg is not None or bare.name in self.__dict__.get("stack_puns", {}):
+            if agg is not None and not (agg[1].field is not None and not agg[1].float and
+                                        agg[1].bits == dst.bits):
+                return None             # (an integer field moved whole: `*(double *)&a1.n`, below)
+            if bare.name in self.__dict__.get("stack_puns", {}):
                 return None
             return f"{lhs} = *({float_ctype(dst.bits)} *)&{self.vname(bare.name)};"
         if dst_f or dst.name in self.__dict__.get("agg_fields", {}):

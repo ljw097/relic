@@ -141,7 +141,7 @@ def _stack_pieces(st: _Struct, at: int) -> list[Piece]:
 
 
 _ABIS = ("x64-sysv", "arm64-aapcs", "riscv64-lp64d", "x64-win", "arm-aapcs", "arm-aapcs-vfp", "ppc64-elfv2",
-         "mips-n64", "mips-o32")
+         "mips-n64", "mips-o32", "ppc32-sysv", "ppc64-elfv1")
 
 
 def plan(an: "Analysis", arch: "ArchInfo", name: str) -> Plan | None:
@@ -527,6 +527,43 @@ def _dword_pieces(st: _Struct, locs: list) -> list[Piece]:
     return out
 
 
+def _plan_elfv1(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """Big-endian PowerPC64 (ELFv1), structs of 8-byte fields (long, pointer, double): every
+    argument takes doubleword positions, r3-r10 then the stack; a struct's doublewords travel in
+    GPRs as they are in memory (doubles too: no HFA in FPRs), a scalar double in the next FPR
+    (its position used up); every struct result through a pointer in r3. Smaller fields would
+    sit in the high bits of a register (big-endian): those prototypes keep the usual parameters."""
+    for st in [*structs, rst]:
+        if st is not None and any(b != 8 or o % 8 for o, b, _, _ in st.fields):
+            return None
+    fps = [f"f{n}" for n in range(1, 14)]
+    pos = 0
+    out = Plan([], ret, ret_ptr="r3")
+
+    def loc(k):
+        return f"r{3 + k}" if k < 8 else (k - 8) * 8
+    if rst is not None:
+        out.ret_memory = True
+        pos = 1
+    for t, st in zip(params, structs):
+        if st is None:
+            ct = an.resolve_type(t).strip()
+            if ct in ("float", "long double"):
+                return None
+            if ct == "double":
+                if not fps:
+                    return None
+                out.params.append(Param(t, loc=fps.pop(0)))
+            else:
+                out.params.append(Param(t, loc=loc(pos)))
+            pos += 1
+            continue
+        out.params.append(Param(t, [Piece(loc(pos + k), o, name, 64, False, ct)
+                                    for k, (o, b, ct, name) in enumerate(st.fields)]))
+        pos += len(st.fields)
+    return out
+
+
 def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
     """PowerPC64 ELFv2 (little-endian): every argument takes doubleword positions in the
     parameter save area, the first eight in r3-r10 and the rest on the stack; a struct takes as
@@ -571,6 +608,33 @@ def _plan_elfv2(an: "Analysis", params: list, ret: str, structs: list, rst) -> P
         else:
             out.params.append(Param(t, _dword_pieces(st, [loc(pos + k) for k in range(words)])))
         pos += words
+    return out
+
+
+def _plan_ppc32(an: "Analysis", params: list, ret: str, structs: list, rst) -> Plan | None:
+    """32-bit PowerPC SVR4: a struct argument is a pointer to a copy the caller makes (in the next
+    of r3-r10), a struct result goes where a pointer the caller passes first, in r3, points. A
+    float / double in the next of f1-f8, any other argument in the next GPR; 8-byte integers (in
+    register pairs) and arguments past the registers keep the usual parameters."""
+    gprs = [f"r{n}" for n in range(3, 11)]
+    fprs = [f"f{n}" for n in range(1, 9)]
+    out = Plan([], ret, ret_ptr="r3")
+    if rst is not None:
+        out.ret_memory = True
+        gprs.pop(0)
+    for t, st in zip(params, structs):
+        if st is not None:
+            if not gprs:
+                return None
+            out.params.append(Param(t, ref=gprs.pop(0)))
+            continue
+        ct = an.resolve_type(t).strip()
+        if ct in ("long long", "unsigned long long", "int64_t", "uint64_t", "long double"):
+            return None
+        pool = fprs if ct in _FLOATS else gprs
+        if not pool:
+            return None
+        out.params.append(Param(t, loc=pool.pop(0)))
     return out
 
 
@@ -663,13 +727,17 @@ def plan_proto(an: "Analysis", arch: "ArchInfo", proto: dict | None) -> Plan | N
         return _plan_arm(an, params, ret, structs, rst, arch.name == "arm-aapcs-vfp")
     if arch.name == "mips-o32":
         return _plan_o32(an, params, ret, structs, rst)
+    if arch.name == "ppc32-sysv":
+        return _plan_ppc32(an, params, ret, structs, rst)
     if arch.name == "mips-n64":
         if an.bin.endian != "little":
             return None
         return _plan_n64(an, params, ret, structs, rst)
+    if arch.name == "ppc64-elfv1":
+        return _plan_elfv1(an, params, ret, structs, rst)
     if arch.name == "ppc64-elfv2":
         if an.bin.endian != "little":
-            return None                 # (big-endian ELFv2: the bytes of a register are the other way round)
+            return None
         return _plan_elfv2(an, params, ret, structs, rst)
     ints, sses = list(_INT_REGS), list(_SSE_REGS)
     out = Plan([], ret)
@@ -765,7 +833,7 @@ def part_fields(an: "Analysis", name: str, n: int) -> list[list[tuple[int, int, 
         words = [e for e in range(0, st.size, 4) if any(o <= e < o + b or e <= o < e + 4 for o, b, _, _ in st.fields)]
         if len(words) == n:
             return [[((o - e) * 8, b * 8, ct) for o, b, ct, _ in st.fields if e <= o < e + 4] for e in words]
-    if _ppc64(an) and hfa(st) == "double" and len(st.fields) == n:
+    if _ppc64(an) and (hfa(st) == "double" or an.bin.endian != "little") and len(st.fields) == n:
         return [[(0, 64, ct)] for _, b, ct, _ in st.fields]
     if _a64(an) or _rv(an) or _win(an) or _ppc64(an):
         eights = list(range(0, st.size, 8))
@@ -787,6 +855,8 @@ def part_floats(an: "Analysis", name: str, n: int) -> list[bool]:
         return [False] * n
     if _win(an):
         return [False] * n
+    if _ppc64(an) and an.bin.endian != "little":
+        return [False] * n                  # (ELFv1: every part in a GPR)
     if _ppc64(an):
         return [hfa(st) == "double" and len(st.fields) == n] * n
     if _arm(an):

@@ -35,6 +35,7 @@ _INT_ARGS = {
     "mips-n64": tuple(f"a{k}" for k in range(8)),
     "ppc32-sysv": tuple(f"r{k}" for k in range(3, 11)),
     "ppc64-elfv2": tuple(f"r{k}" for k in range(3, 11)),
+    "ppc64-elfv1": tuple(f"r{k}" for k in range(3, 11)),
     "riscv64-lp64d": tuple(f"a{k}" for k in range(8)),
     "riscv32-ilp32d": tuple(f"a{k}" for k in range(8)),
 }
@@ -862,6 +863,8 @@ def param_base(arch: ArchInfo) -> int:
     at the stack pointer itself where the return address is in a register (AArch64)."""
     if arch.name.startswith("ppc32"):
         return 8                    # above the back chain and the callee's LR save word
+    if arch.name == "ppc64-elfv1":
+        return 112                  # (ELFv1: a 48-byte frame header)
     if arch.name.startswith("ppc64"):
         return 96                   # the parameter save area (32), past the 8 register doublewords
     return arch.bits // 8 if arch.name.startswith(("x86", "x64")) else 0
@@ -1236,6 +1239,8 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
         v = got.get(loc) if isinstance(loc, int) else uses.get(loc)
         if v is None:
             return None
+        if fl and bits == 32 and arch.name.startswith("ppc") and v.bits == 64:
+            return Intrinsic("fpconv", (v,), 32)    # (PowerPC: a float travels in its double form)
         if fl and v.bits > bits or not fl and v.bits > bits and bits < 64:
             v = Cast("low", v, bits)
         return v
@@ -1247,7 +1252,7 @@ def _agg_call(an: "Analysis", arch: ArchInfo, fn: IRFunction, b, k: int, s: Call
         from .aggabi import struct_of
         rst = struct_of(an, p.ret)
         ptr = uses[p.ret_ptr]
-        args.append(Intrinsic(f"{STRUCT_RET}{rst.size}", (ptr,), ptr.bits) if rst is not None else ptr)
+        args.append(Intrinsic(f"{STRUCT_RET}{rst.size}:{rst.name}", (ptr,), ptr.bits) if rst is not None else ptr)
     for prm in p.params:
         if prm.ref is not None:             # by reference (AArch64, Win64): the struct the pointer points to
             ptr = got.get(prm.ref) if isinstance(prm.ref, int) else uses.get(prm.ref)

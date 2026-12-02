@@ -445,6 +445,21 @@ class PpcLifter:
     def _x_stxvx(self, i, w, rt, ra, rb, rc):
         self._vsx_whole(i, w, rt, self.addr_x(ra, rb), False)
 
+    def _x_lxvd2x(self, i, w, rt, ra, rb, rc):
+        """lxvd2x vsT, rA, rB: two doublewords, element 0 (the FPR) from the lower address."""
+        d0, d1 = self._vsx_dw(w, rt, 0)
+        ea = self.addr_x(ra, rb)
+        a = self.tmp(Load(ea, 64))
+        b = self.tmp(Load(BinOp("+", ea, Const(8, ea.bits), ea.bits), 64))
+        self.assign(d0, a)
+        self.assign(d1, b)
+
+    def _x_stxvd2x(self, i, w, rt, ra, rb, rc):
+        d0, d1 = self._vsx_dw(w, rt, 0)
+        ea = self.addr_x(ra, rb)
+        self.emit(Store(i.addr, ea, d0))
+        self.emit(Store(i.addr, BinOp("+", ea, Const(8, ea.bits), ea.bits), d1))
+
     def _x_mfvsrld(self, i, w, rs, ra, rb, rc):
         """mfvsrld rA, vsS: doubleword 1."""
         self.set_gpr(ra, self._vsx_dw(w, rs, 0)[1])
@@ -1449,7 +1464,8 @@ _X31 = {28: "_x_and", 60: "_x_andc", 444: "_x_or", 412: "_x_orc", 316: "_x_xor",
         **{xo: "_x_fmem" for xo in (535, 567, 599, 631, 663, 695, 727, 759, 855, 887, 983)},
         **{xo: "_x_vsxmem" for xo in (588, 524, 76, 12, 716, 652, 140)},
         51: "_x_mfvsrd", 179: "_x_mtvsrd", 211: "_x_mtvsrwa", 243: "_x_mtvsrwz", 115: "_x_mfvsrwz",
-        307: "_x_mfvsrld", 435: "_x_mtvsrdd", 268: "_x_lxvx", 396: "_x_stxvx",
+        307: "_x_mfvsrld", 435: "_x_mtvsrdd", 268: "_x_lxvx", 396: "_x_stxvx", 844: "_x_lxvd2x",
+        972: "_x_stxvd2x",
         890: "_x_extswsli", 891: "_x_extswsli", 19: "_x_mfcr", 598: "_x_sync", 4: "_x_tw", 150: "_x_stcx",
         214: "_x_stcx", 779: "_x_modsw",
         267: "_x_moduw",

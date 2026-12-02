@@ -126,6 +126,11 @@ PPC64 = ArchInfo(
 )
 
 
+# big-endian PowerPC64 (ELFv1): the same registers, a 48-byte frame header (the parameter save
+# area at 48, the first stack argument at 112)
+PPC64_V1 = replace(PPC64, name="ppc64-elfv1")
+
+
 _RV_ARGS = tuple(f"a{k}" for k in range(8))
 _RV_FARGS = tuple(f"fa{k}" for k in range(8))
 RISCV64 = ArchInfo(
@@ -168,7 +173,7 @@ def arch_for(binary) -> ArchInfo:
     if binary.arch == "ppc":
         return PPC32
     if binary.arch == "ppc64":
-        return PPC64
+        return PPC64 if getattr(binary, "endian", "little") == "little" else PPC64_V1
     from ..disasm import DISASM_ONLY
     if binary.arch in DISASM_ONLY:
         raise NotImplementedError(f"{binary.arch}: disassembly only, no decompiler for this processor")

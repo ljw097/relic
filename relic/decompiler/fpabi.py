@@ -26,6 +26,7 @@ FP_ARGS = {"x64-sysv": tuple(f"xmm{k}" for k in range(8)), "x64-win": tuple(f"xm
            "riscv32-ilp32d": tuple(f"fa{k}" for k in range(8)),
            "ppc32-sysv": tuple(f"f{k}" for k in range(1, 9)),
            "ppc64-elfv2": tuple(f"f{k}" for k in range(1, 14)),
+           "ppc64-elfv1": tuple(f"f{k}" for k in range(1, 14)),
            "x86-cdecl": ()}             # (on the stack; a result in x87_0)
 FP_RET = "xmm0"                  # x86-64; AArch64 returns floats in v0 (see fp_ret_reg)
 
@@ -683,8 +684,8 @@ def place_args(arch: ArchInfo, classes: list[str], int_regs: tuple[str, ...],
                 out.append(int_regs[ncrn] if ncrn < len(int_regs) else None)
                 ncrn += 1
         return out
-    if arch.name == "ppc64-elfv2":
-        # ELFv2: every argument takes the next doubleword position (r3-r10); a float / double
+    if arch.name in ("ppc64-elfv2", "ppc64-elfv1"):
+        # ELFv2 (and v1): every argument takes the next doubleword position (r3-r10); a float / double
         # goes in the next FPR and still uses up its position
         nf = 0
         for k, c in enumerate(classes):
@@ -768,6 +769,8 @@ def stack_arg_base(arch: ArchInfo) -> int:
     callee 32 bytes of home space for the register arguments)."""
     if arch.name.startswith("ppc32"):
         return 8                    # past the back chain and the LR save word
+    if arch.name == "ppc64-elfv1":
+        return 112                  # (ELFv1: past a 48-byte frame header)
     if arch.name.startswith("ppc64"):
         return 96                   # the parameter save area past the 8 register doublewords
     if arch.name == "mips-o32":

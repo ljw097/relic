@@ -247,10 +247,14 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
                 # it starts in
                 off = frame.offset_of(e.args[0])
                 if off is not None:
+                    size, _, sname = e.name[len(STRUCT_RET):].partition(":")
                     sl = slot(off)
                     sl.taken = True
                     if any(o < off < o + x.width for o, x in frame.slots.items() if x.kind == "local"):
-                        sl.width = max(sl.width, int(e.name[len(STRUCT_RET):]))
+                        sl.width = max(sl.width, int(size))
+                    # (a place reused for structs of several types: one buffer, see below)
+                    extents[off] = max(extents.get(off, 0), int(size))
+                    kinds.setdefault(off, set()).add(STRUCT_COPY + sname)
                 continue
             if isinstance(e, Intrinsic) and e.name.startswith(RESULT_AT) and e.args:
                 # where a callee writes its struct result (AArch64 x8): that many bytes, one object
@@ -276,13 +280,21 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
     # the slots inside are parts of one buffer (with one type, the C writer shows that struct and
     # its fields instead)
     for off, size in extents.items():
-        if len(kinds.get(off, ())) < 2:
+        if len(kinds.get(off, ())) < 2 or off not in frame.slots:
             continue
-        for o in [o for o in frame.slots if off < o < off + size and frame.slots[o].kind == "local"]:
-            del frame.slots[o]
+        end = off + size
+        while True:             # (a struct passed from a slot taken in: its bytes belong here too)
+            inner = [o for o in frame.slots if off < o < end and frame.slots[o].kind == "local"]
+            if not inner:
+                break
+            for o in inner:
+                end = max(end, o + extents.get(o, 0))
+                del frame.slots[o]
         sl = frame.slots.get(off)
         if sl is not None and sl.kind == "local":
             sl.width = max(sl.width, 1)
+            if end - off > size:            # (wider than any struct put there: one byte buffer)
+                sl.width, sl.taken, sl.kind = end - off, True, "buffer"
 
     # `buf[1]` read directly (an inlined loop over a char buffer, peeled): a byte slot that is
     # only loaded, right after an address-taken byte buffer, is part of that buffer
