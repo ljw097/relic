@@ -886,8 +886,16 @@ class Analysis:
                     shown = plan_proto(self, arch_for(self.bin), protos[name]) is not None
                 except NotImplementedError:
                     shown = False
-            if shown:
-                ints, floats = [t for _, t in proto.params], []     # (structs by value: named in C order)
+            soft = False
+            try:
+                from ..decompiler.arch import arch_for
+                from ..decompiler.fpabi import soft_float
+                soft = soft_float(arch_for(self.bin))
+            except NotImplementedError:
+                pass
+            if shown or soft:
+                # (structs by value, or soft float -- floats in the core registers too: named in C order)
+                ints, floats = [t for _, t in proto.params], []
             elif by_value:
                 # not shown as structs (another ABI, two fields in one register): which register
                 # holds which parameter is not known (a struct takes one or two, a hidden result

@@ -10,14 +10,14 @@ The goal is admittedly ambitious: something as good as IDA Pro with Hex-Rays, an
 can manage it. It isn't there yet. But for the everyday stuff it already works well: opening an
 x86-64 or ARM binary, finding your way around, naming things, reading the pseudocode, and
 measuring an overflow offset in the debugger. The current release is
-[1.9.0](https://github.com/ljw097/relic/releases/tag/v1.9.0).
+[1.10.0](https://github.com/ljw097/relic/releases/tag/v1.10.0).
 
 ![The Relic debugger stopped in vuln() right after gets(): the AAAA… input shows up in the registers and the stack telescope](docs/screenshots/debugger.png)
 
 ## Installing
 
 Grab the executable for your system from the
-[release page](https://github.com/ljw097/relic/releases/tag/v1.9.0) and run it. There's nothing
+[release page](https://github.com/ljw097/relic/releases/tag/v1.10.0) and run it. There's nothing
 to install:
 
 - **Windows**: `relic-<version>-windows-x86_64.exe`
@@ -38,7 +38,7 @@ If you have Python 3.10 or newer, you can install the wheel from the release pag
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install https://github.com/ljw097/relic/releases/download/v1.9.0/relic_re-1.9.0-py3-none-any.whl
+.venv/bin/pip install https://github.com/ljw097/relic/releases/download/v1.10.0/relic_re-1.10.0-py3-none-any.whl
 .venv/bin/relic
 ```
 
@@ -137,7 +137,7 @@ matters to me when I'm actually reversing something. Right now it comes to **abo
 | Processors (8) | 100% | Decompiles x86/x64, ARM/Thumb, AArch64, MIPS32/64, RISC-V and PowerPC 32/64. Disassembles SPARC, SystemZ, M68K, SH, TriCore, eBPF and WebAssembly |
 | Auto-analysis (14) | 100% | Finds 99.9% of the functions in stripped bash, and 99.96% even with `.eh_frame` removed; F1 0.995–1.000 on the benchmark builds of brotli, Lua and zstd. C++ classes from RTTI, virtual and indirect call targets, computed `goto` tables, data mixed into code. bash takes about 7 seconds |
 | Library identification (8) | 100% | Names 83–94% of the original functions in stripped static test binaries, with no wrong names |
-| Type system (10) | 99% | libc flags print as their constants (`PROT_READ \| PROT_WRITE`), header `#define` groups become enums. Structs passed and returned by value (from a header's prototypes) on x86-64 Linux and Windows, AArch64, 32-bit ARM (hard float), RISC-V 64, PowerPC 32/64 (both byte orders) and MIPS (integer fields on o32 and n64): fields sharing a register, floats packed two to an SSE register, HFAs, structs straddling registers and the stack. Not yet on RV32 and soft-float ARM (soft-float arithmetic itself is not decompiled as such yet), nor floats on MIPS. Parameter types against debug info: 81% right in kind and size (angr 72%, Ghidra 41%) |
+| Type system (10) | 99% | libc flags print as their constants (`PROT_READ \| PROT_WRITE`), header `#define` groups become enums. Structs passed and returned by value (from a header's prototypes) on x86-64 Linux and Windows, AArch64, 32-bit ARM (hard and soft float), RISC-V 64, PowerPC 32/64 (both byte orders) and MIPS (integer fields on o32 and n64): fields sharing a register, floats packed two to an SSE register, HFAs, structs straddling registers and the stack. Soft-float ARM's libgcc calls read as plain `double` / `float` arithmetic. Not yet on RV32, nor floats on MIPS. Parameter types against debug info: 81% right in kind and size (angr 72%, Ghidra 41%) |
 | Decompiler (20) | 70% | The output compiles again and computes what the program computes for 81 of 84 benchmark functions, more than Ghidra or angr. Gotos the structurer leaves are replaced by flag variables where that keeps the code readable (cat 195 → 163, gzip 362 → 228, grep 1087 → 645), or everywhere with `--gotos all`; what remains is in big state machines like gnulib's `quotearg`. Keeps more variables than the source has. SSE/AVX shows as intrinsics, x87 works, `long double` included |
 | Interactive UI (12) | 100% | |
 | Scripting & extensions (8) | 100% | |

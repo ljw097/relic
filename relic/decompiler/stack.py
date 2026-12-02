@@ -327,6 +327,34 @@ def analyze_frame(fn: IRFunction, arch: ArchInfo, guards=frozenset()) -> Frame:
             del frame.slots[off]
             continue
         wide = sl if sl.kind == "local" and sl.width >= 2 or sl is wide else None
+    # a local whose address is taken, then the locals right after it that are only ever written
+    # (an array filled a word at a time and handed to a call): one object -- nothing else reads them
+    # (a struct by value or a struct result's place (aggabi) is typed as that struct already)
+    loaded, structs = set(), set()
+    for st in fn.stmts():
+        for top in stmt_exprs(st):
+            for x in walk(top):
+                if isinstance(x, Load):
+                    off = frame.offset_of(x.addr)
+                    if off is not None:
+                        loaded.add(off)
+                elif isinstance(x, Intrinsic) and x.name.startswith(("struct", "resultat:")) and x.args:
+                    off = frame.offset_of(x.args[0])
+                    if off is not None:
+                        structs.add(off)
+    for off in sorted(frame.slots):
+        sl = frame.slots.get(off)
+        if sl is None or sl.kind not in ("local", "buffer") or not sl.taken or off in structs:
+            continue
+        end = off + max(sl.width, 1)
+        while True:
+            nxt = frame.slots.get(end)
+            if nxt is None or nxt.kind != "local" or nxt.taken or end in loaded or nxt.width < 1:
+                break
+            del frame.slots[end]
+            end += nxt.width
+        if end > off + max(sl.width, 1):
+            sl.width = end - off
     # size each slot by the distance to the next slot above it; classify leftovers
     offs = sorted(frame.slots)
     for i, off in enumerate(offs):

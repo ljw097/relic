@@ -1070,6 +1070,8 @@ class ArmLifter:
     def _i_bl(self, i, ops, upd):
         if i.target is not None and self._aeabi_div(self.an.name(i.target) or ""):
             return
+        if i.target is not None and self._softfp(self.an.name(i.target) or ""):
+            return
         target = Const(i.target, 32) if i.target is not None else self.operand(ops[0])
         self.emit(CallStmt(i.addr, Call(target, (), 32), noreturn=self._noreturn(i), name=self.an.call_name(i)))
 
@@ -1087,6 +1089,101 @@ class ArmLifter:
 
     def _i_b(self, i, ops, upd):
         self.emit(Jump(i.addr, i.target))
+
+    # libgcc's soft-float helpers (cores without an FPU, `-mfloat-abi=soft`): a double in r0:r1
+    # (r2:r3 the second), a float in r0 (r1): (kind, operation)
+    _SOFTFP = {
+        **{n: ("dd", op) for op, names in (("f+", ("aeabi_dadd", "adddf3")), ("f-", ("aeabi_dsub", "subdf3")),
+                                            ("f*", ("aeabi_dmul", "muldf3")), ("f/", ("aeabi_ddiv", "divdf3")))
+           for n in names},
+        "aeabi_drsub": ("dd", "rf-"), "aeabi_drdiv": ("dd", "rf/"),
+        **{n: ("ff", op) for op, names in (("f+", ("aeabi_fadd", "addsf3")), ("f-", ("aeabi_fsub", "subsf3")),
+                                            ("f*", ("aeabi_fmul", "mulsf3")), ("f/", ("aeabi_fdiv", "divsf3")))
+           for n in names},
+        "aeabi_frsub": ("ff", "rf-"), "aeabi_frdiv": ("ff", "rf/"),
+        **{n: ("dcmp", op) for op, names in (("f==", ("aeabi_dcmpeq",)), ("f<", ("aeabi_dcmplt",)),
+                                              ("f<=", ("aeabi_dcmple",)), ("rf<=", ("aeabi_dcmpge",)),
+                                              ("rf<", ("aeabi_dcmpgt",)), ("funord", ("aeabi_dcmpun",)))
+           for n in names},
+        **{n: ("fcmp", op) for op, names in (("f==", ("aeabi_fcmpeq",)), ("f<", ("aeabi_fcmplt",)),
+                                              ("f<=", ("aeabi_fcmple",)), ("rf<=", ("aeabi_fcmpge",)),
+                                              ("rf<", ("aeabi_fcmpgt",)), ("funord", ("aeabi_fcmpun",)))
+           for n in names},
+        "aeabi_cdcmple": ("dflags", ""), "aeabi_cdcmpeq": ("dflags", ""), "aeabi_cdrcmple": ("dflags", "r"),
+        "aeabi_cfcmple": ("fflags", ""), "aeabi_cfcmpeq": ("fflags", ""), "aeabi_cfrcmple": ("fflags", "r"),
+        **{n: ("i2d", "sitofp") for n in ("aeabi_i2d", "floatsidf")},
+        **{n: ("i2d", "uitofp") for n in ("aeabi_ui2d", "floatunsidf")},
+        **{n: ("l2d", "sitofp") for n in ("aeabi_l2d", "floatdidf")},
+        **{n: ("l2d", "uitofp") for n in ("aeabi_ul2d", "floatundidf")},
+        **{n: ("i2f", "sitofp") for n in ("aeabi_i2f", "floatsisf")},
+        **{n: ("i2f", "uitofp") for n in ("aeabi_ui2f", "floatunsisf")},
+        **{n: ("l2f", "sitofp") for n in ("aeabi_l2f", "floatdisf")},
+        **{n: ("l2f", "uitofp") for n in ("aeabi_ul2f", "floatundisf")},
+        **{n: ("d2i", "fptosi") for n in ("aeabi_d2iz", "fixdfsi")},
+        **{n: ("d2i", "fptoui") for n in ("aeabi_d2uiz", "fixunsdfsi")},
+        **{n: ("d2l", "fptosi") for n in ("aeabi_d2lz", "fixdfdi")},
+        **{n: ("d2l", "fptoui") for n in ("aeabi_d2ulz", "fixunsdfdi")},
+        **{n: ("f2i", "fptosi") for n in ("aeabi_f2iz", "fixsfsi")},
+        **{n: ("f2i", "fptoui") for n in ("aeabi_f2uiz", "fixunssfsi")},
+        **{n: ("f2d", "fpconv") for n in ("aeabi_f2d", "extendsfdf2")},
+        **{n: ("d2f", "fpconv") for n in ("aeabi_d2f", "truncdfsf2")},
+    }
+
+    def _pair(self, lo: str, hi: str) -> Expr:
+        """The 64-bit value in a register pair (the low word in `lo`: little-endian)."""
+        return BinOp("|", BinOp("<<", cast("zext", Reg(hi, 32), 64), Const(32, 8), 64),
+                     cast("zext", Reg(lo, 32), 64), 64)
+
+    def _set_pair(self, v: Expr, lo: str = "r0", hi: str = "r1"):
+        t = self.tmp(v)
+        self.write_reg(lo, cast("low", t, 32))
+        self.write_reg(hi, Extract(t, 32, 32))
+
+    def _softfp(self, name: str) -> bool:
+        """A call of a soft-float helper is the operation it does: `__aeabi_dmul` is `*` on the
+        doubles in r0:r1 and r2:r3, its result in r0:r1; `__aeabi_cdcmple` sets the flags as a
+        compare does (Z: equal, C clear: less)."""
+        entry = self._SOFTFP.get(name.lstrip("_"))
+        if entry is None or self.an.bin.endian != "little":
+            return False
+        kind, op = entry
+        rev = op.startswith("r")
+        op = op[1:] if rev else op
+        if kind in ("dd", "dcmp", "dflags"):
+            a, b = self.tmp(self._pair("r0", "r1")), self.tmp(self._pair("r2", "r3"))
+        elif kind in ("ff", "fcmp", "fflags"):
+            a, b = self.tmp(Reg("r0", 32)), self.tmp(Reg("r1", 32))
+        if rev:
+            a, b = b, a
+        if kind == "dd":
+            self._set_pair(BinOp(op, a, b, 64))
+        elif kind == "ff":
+            self.write_reg("r0", BinOp(op, a, b, 32))
+        elif kind in ("dcmp", "fcmp"):
+            self.write_reg("r0", cast("zext", BinOp(op, a, b, 1), 32))
+        elif kind in ("dflags", "fflags"):
+            # (unordered: C set, Z clear -- as `vcmp` + `vmrs` leave them)
+            self.assign(ZF, BinOp("f==", a, b, 1))
+            self.assign(CF, UnOp("!", BinOp("f<", a, b, 1), 1))
+            self.assign(SF, BinOp("f<", a, b, 1))
+            self.assign(OF, BinOp("funord", a, b, 1))
+        elif kind in ("i2d", "i2f"):
+            v = Intrinsic(op, (Reg("r0", 32),), 64 if kind == "i2d" else 32)
+            self._set_pair(v) if kind == "i2d" else self.write_reg("r0", v)
+        elif kind in ("l2d", "l2f"):
+            v = Intrinsic(op, (self.tmp(self._pair("r0", "r1")),), 64 if kind == "l2d" else 32)
+            self._set_pair(v) if kind == "l2d" else self.write_reg("r0", v)
+        elif kind in ("d2i", "d2l", "d2f"):
+            x = self.tmp(self._pair("r0", "r1"))
+            if kind == "d2l":
+                self._set_pair(Intrinsic(op, (x,), 64))
+            else:
+                self.write_reg("r0", Intrinsic(op, (x,), 32))
+        elif kind == "f2i":
+            self.write_reg("r0", Intrinsic(op, (Reg("r0", 32),), 32))
+        elif kind == "f2d":
+            self._set_pair(Intrinsic(op, (Reg("r0", 32),), 64))
+        return True
 
     def _aeabi_div(self, name: str) -> bool:
         """libgcc's EABI division helpers (cores without a divide instruction) are plain `/` and `%`:
@@ -1128,6 +1225,8 @@ class ArmLifter:
         if i.target is not None:
             if i.target in func.blocks:
                 self.emit(Jump(i.addr, i.target))
+            elif self._softfp(self.an.name(i.target) or ""):
+                self.emit(Return(i.addr))       # (a soft-float helper tail-called: its result is returned)
             else:
                 self.emit(CallStmt(i.addr, Call(Const(i.target, 32), (), 32), tail=True, name=self.an.name(i.target)))
                 self.emit(Return(i.addr))

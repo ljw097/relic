@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .arch import ArchInfo
-from .ir import (Assign, BinOp, CallStmt, Cast, Const, Expr, Extract, IRFunction, Reg, Return, Var, children, stmt_defs,
-                 stmt_exprs)
+from .ir import (Assign, BinOp, CallStmt, Cast, Const, Expr, Extract, IRFunction, Phi, Reg, Return, Var, children,
+                 stmt_defs, stmt_exprs, walk)
 
 if TYPE_CHECKING:
     from ..analysis import Analysis, Function
@@ -166,7 +166,20 @@ def fp_return(an: "Analysis", func: "Function") -> int | None:
         arch = arch_for(an.bin)
     except NotImplementedError:
         return None
-    if not is_fp_arch(arch) or func.is_import or (an.name(func.addr) or "") == "main":
+    if func.is_import or (an.name(func.addr) or "") == "main":
+        return None
+    if soft_float(arch):
+        c = _cache(an, "softret")
+        if func.addr not in c:
+            c[func.addr] = None
+            user = an.var_types.get(func.addr, {}).get("@return")      # the user's / a header's type
+            if user is not None:
+                user = an.resolve_type(user).strip()
+                c[func.addr] = {"double": 64, "float": 32}.get(user)
+            else:
+                c[func.addr] = _soft_return(an, func)
+        return c[func.addr]
+    if not is_fp_arch(arch):
         return None
     c = _cache(an, "ret")
     if func.addr in c:
@@ -199,8 +212,13 @@ def set_fp_returns(an: "Analysis", func: "Function", fn: IRFunction) -> int | No
     """Make the `return`s of a lifted function that returns a float read it from xmm0 (SSA
     construction would otherwise return rax); the float's width, or None."""
     w = fp_return(an, func)
+    from .arch import arch_for
+    if w is not None and soft_float(arch_for(an.bin)):
+        for s in fn.stmts():           # (soft float: r0, or the double in r0:r1)
+            if isinstance(s, Return) and s.value is None:
+                s.value = soft_pair("r0", "r1") if w == 64 else Reg("r0", 32)
+        return w
     if w is not None:
-        from .arch import arch_for
         reg = fp_result_reg(arch_for(an.bin), w)
         ppc = an.bin.arch.startswith("ppc")
         for s in fn.stmts():
@@ -532,12 +550,224 @@ def fp_params(an: "Analysis", arch: ArchInfo, target: int) -> list[tuple[str, in
     return out
 
 
+# ------------------------------------------------------------------ soft float (ARM, no FPU)
+def soft_float(arch: ArchInfo) -> bool:
+    """32-bit ARM without the hard-float ABI: floats travel in core registers (a double in a pair,
+    the low word first) and libgcc helpers do the arithmetic (lift/arm.py `_softfp`)."""
+    return arch.name == "arm-aapcs"
+
+
+def soft_pair(lo: str, hi: str, version: int | None = None):
+    """The double in a register pair, as the lifter builds it (`hi << 32 | lo`)."""
+    from .ir import BinOp, Const
+    if version is None:
+        a, b = Reg(hi, 32), Reg(lo, 32)
+    else:
+        a, b = Var(hi, version, 32), Var(lo, version, 32)
+    return BinOp("|", BinOp("<<", Cast("zext", a, 64), Const(32, 8), 64), Cast("zext", b, 64), 64)
+
+
+def _pair_regs(e):
+    """(lo, hi) of `soft_pair` over two entry values, else None."""
+    from .ir import BinOp, Const
+    if not (isinstance(e, BinOp) and e.op == "|" and e.bits == 64):
+        return None
+    for sh, lo in ((e.a, e.b), (e.b, e.a)):
+        if isinstance(sh, BinOp) and sh.op == "<<" and isinstance(sh.b, Const) and sh.b.value == 32 and \
+                isinstance(sh.a, Cast) and sh.a.kind == "zext" and isinstance(sh.a.a, Var) and \
+                isinstance(lo, Cast) and lo.kind == "zext" and isinstance(lo.a, Var) and \
+                sh.a.a.version == 0 and lo.a.version == 0 and lo.a.bits == 32 and sh.a.a.bits == 32:
+            return lo.a.name, sh.a.a.name
+    return None
+
+
+def _float_operand_vars(e) -> set[str]:
+    """Entry values read as a 32-bit float operand in `e`."""
+    from .fpconst import float_operands
+    out = set()
+    for x in walk(e):
+        for k in float_operands(x):
+            if isinstance(k, Var) and k.version == 0 and k.bits == 32 and k.name in ("r0", "r1", "r2", "r3"):
+                out.add(k.name)
+    return out
+
+
+def soft_params(an: "Analysis", arch: ArchInfo, target: int) -> list[tuple[str, int]]:
+    """Soft-float ARM: the parameters that are floats -- a double is a register pair (r0:r1,
+    r2:r3) the function only ever reads as one 64-bit value, a float a register it only reads as
+    a float operand. [("r0:r1", 64), ("r2", 32), ...] in register order."""
+    c = _cache(an, "softp")
+    if target in c:
+        return c[target]
+    c[target] = []
+    from .calls import _entry_opt
+    ssa = _entry_opt(an, arch, target)
+    if ssa is None:
+        return []
+    from .ir import stmt_exprs
+    pairs: set[tuple[str, str]] = set()
+    floats: set[str] = set()
+    other: set[str] = set()
+
+    def visit(e):
+        p = _pair_regs(e)
+        if p is not None:
+            pairs.add(p)
+            return
+        if isinstance(e, Var) and e.version == 0:
+            other.add(e.name)
+            return
+        from .ir import children
+        for k in children(e):
+            visit(k)
+    # -O0 spills each register to its own word and reloads the slots as the float: a pair stored
+    # side by side and read back as 64 bits, a register stored and read back as a float operand
+    from .calls import _split_addr
+    from .fpconst import float_operands
+    from .ir import Load, Store
+    argregs = ("r0", "r1", "r2", "r3")
+    spill = {_split_addr(st.dst): st.src.name for st in ssa.stmts()
+             if isinstance(st, Store) and isinstance(st.src, Var) and st.src.version == 0 and
+             st.src.bits == 32 and st.src.name in argregs}
+    wide, fwords = set(), set()
+    for st in ssa.stmts():
+        for top in stmt_exprs(st):
+            for x in walk(top):
+                if isinstance(x, Load) and x.bits == 64:
+                    wide.add(_split_addr(x.addr))
+                for k in float_operands(x):
+                    if isinstance(k, Load) and k.bits == 32:
+                        fwords.add(_split_addr(k.addr))
+    spilled = set()
+    for (base, k), r in spill.items():
+        h = spill.get((base, k + 4))
+        if (base, k) in wide and h is not None and (r, h) in (("r0", "r1"), ("r2", "r3")):
+            pairs.add((r, h))
+            spilled |= {r, h}
+        elif (base, k) in fwords:
+            floats.add(r)
+            spilled.add(r)
+    for st in ssa.stmts():
+        if isinstance(st, Assign) and isinstance(st.src, Phi):
+            for _, v in st.src.sources:
+                visit(v)
+            continue
+        if isinstance(st, Store) and isinstance(st.src, Var) and st.src.version == 0 and st.src.name in spilled:
+            visit(st.dst)
+            continue
+        for top in stmt_exprs(st):
+            floats |= _float_operand_vars(top)
+            visit(top)
+    out = []
+    for lo, hi in sorted(pairs):
+        if (lo, hi) in (("r0", "r1"), ("r2", "r3")) and lo not in other and hi not in other:
+            out.append((f"{lo}:{hi}", 64))
+    taken = {x for r, _ in out for x in r.split(":")}
+    # a float operand read nowhere else (`mov r0, r4` only to pass it on counts as else)
+    reads = Counter_reads(ssa)
+    for r in sorted(floats - taken):
+        if reads.get(r, 0) and r not in {x for p in pairs for x in p}:
+            out.append((r, 32))
+    order = ["r0", "r1", "r2", "r3"]
+    out.sort(key=lambda rw: order.index(rw[0].split(":")[0]))
+    c[target] = out
+    return out
+
+
+def Counter_reads(ssa) -> dict[str, int]:
+    """How often each entry value of r0-r3 is read."""
+    from .ir import stmt_exprs
+    out: dict[str, int] = {}
+    for st in ssa.stmts():
+        for top in stmt_exprs(st):
+            for x in walk(top):
+                if isinstance(x, Var) and x.version == 0 and x.name in ("r0", "r1", "r2", "r3"):
+                    out[x.name] = out.get(x.name, 0) + 1
+    return out
+
+
+def _called_soft_return(an: "Analysis", s) -> int | None:
+    """Width of the float the callee of `s` returns (soft-float ARM), else None."""
+    from .ir import Const
+    t = s.call.target
+    if not isinstance(t, Const):
+        return None
+    f = an.functions.get(t.value)
+    if f is not None and not f.is_import:
+        return fp_return(an, f)
+    return ret_bits_of(s.name or an.name(t.value))
+
+
+def _soft_return(an: "Analysis", func: "Function") -> int | None:
+    """Soft-float ARM: the function returns a double when every `return` leaves r0 and r1 the two
+    halves of one 64-bit float value, a float when it leaves r0 a float operation's result."""
+    from .cleanup import _lifted
+    from .fp import FARITH
+    from .ir import BinOp, Extract, Intrinsic
+    try:
+        fn = _lifted(an, func)
+    except Exception:  # noqa: BLE001
+        return None
+    widths = set()
+    tmp_defs = {s.dst: s.src for s in fn.stmts() if isinstance(s, Assign)}
+
+    def is_float(e, w):
+        for _ in range(4):
+            if isinstance(e, Reg) and e in tmp_defs and e.name[:1] == "t" and e.name[1:].isdigit():
+                e = tmp_defs[e]
+            else:
+                break
+        return isinstance(e, BinOp) and e.op in FARITH and e.bits == w or \
+            isinstance(e, Intrinsic) and e.name in ("sitofp", "uitofp", "fpconv") and e.bits == w
+    for b in fn.blocks.values():
+        if not b.stmts or not isinstance(b.stmts[-1], Return):
+            continue
+        r0 = r1 = None
+        want = ["r0", "r1"]                 # (followed through register copies: -O0's `mov r2, r0`)
+        for s in reversed(b.stmts[:-1]):
+            if isinstance(s, CallStmt):
+                if r0 is None and r1 is None and want == ["r0", "r1"]:
+                    r0 = r1 = s             # (the double / float a call left there)
+                break
+            if isinstance(s, Assign) and isinstance(s.dst, Reg):
+                for k in (0, 1):
+                    if s.dst.name != want[k] or (r0, r1)[k] is not None:
+                        continue
+                    if isinstance(s.src, Reg) and s.src.bits == 32:
+                        want[k] = s.src.name
+                    elif k == 0:
+                        r0 = s.src
+                    else:
+                        r1 = s.src
+                    break
+            if r0 is not None and r1 is not None:
+                break
+        if isinstance(r0, CallStmt):
+            w = _called_soft_return(an, r0)
+            if w is None:
+                return None
+            widths.add(w)
+        elif isinstance(r0, Cast) and r0.kind == "low" and isinstance(r1, Extract) and r1.lo == 32 and \
+                r0.a == r1.a and is_float(r0.a, 64):
+            widths.add(64)
+        elif isinstance(r0, Const) and isinstance(r1, Const):
+            widths.add(None)            # (a constant double, or two ints: the other returns decide)
+        elif r0 is not None and is_float(r0, 32):
+            widths.add(32)
+        else:
+            return None
+    widths.discard(None)
+    return widths.pop() if len(widths) == 1 else None
+
+
 def float_int_params(an: "Analysis", arch: ArchInfo, target: int) -> list[tuple[str, int]]:
     """RISC-V: once fa0-fa7 are taken, further float arguments travel in the integer argument
     registers. The ones an internal callee moves straight into an FP register (`fmv.d.x fa5, a0`)
     with the width moved (64 double, 32 float); empty unless every fa register is a parameter.
     RV32 has no 64-bit move: a double comes in a pair of registers (`a0:a1`) the callee stores
     side by side and reloads with `fld`."""
+    if soft_float(arch):
+        return soft_params(an, arch, target)
     if not arch.name.startswith("riscv") or len(fp_params(an, arch, target)) < len(FP_ARGS[arch.name]):
         return []
     c = _cache(an, "fint")
@@ -667,12 +897,16 @@ def place_args(arch: ArchInfo, classes: list[str], int_regs: tuple[str, ...],
     if arch.name == "arm64-aapcs-apple" and variadic and fixed is not None:
         # Apple arm64: the fixed arguments in registers, every variadic one in an 8-byte stack slot
         return place_args(arch, classes[:fixed], int_regs) + [None] * (len(classes) - fixed)
-    if arch.name == "arm-aapcs-vfp" and variadic:
-        # a variadic call uses the base standard even on armhf: a double in an even-odd pair of
-        # core registers (`r2:r3`), else on the stack -- and once one is there, all that follow
+    if arch.name == "arm-aapcs-vfp" and variadic or soft_float(arch):
+        # a variadic call uses the base standard even on armhf (and soft float always does): a
+        # double in an even-odd pair of core registers (`r2:r3`), else on the stack -- and once one
+        # is there, all that follow; a float (soft float, not variadic) in one core register
         ncrn = 0
         for c in classes:
-            if c in "df":
+            if c == "f" and soft_float(arch) and not variadic:
+                out.append("=" + int_regs[ncrn] if ncrn < len(int_regs) else None)
+                ncrn += 1
+            elif c in "df":
                 ncrn += ncrn & 1
                 if ncrn + 1 < len(int_regs):
                     out.append(f"{int_regs[ncrn]}:{int_regs[ncrn + 1]}")
