@@ -40,7 +40,8 @@ def _callee_saved(arch: ArchInfo) -> set[str]:
         # s0-s11 (s0 = frame pointer), the return address; fs0-fs11
         return {f"s{k}" for k in range(12)} | {"ra"} | {f"fs{k}" for k in range(12)}
     if arch.name.startswith("mips"):
-        return {f"s{k}" for k in range(8)} | {"fp", "ra"}
+        # s0-s7, fp, ra; f20-f31 (o32) / f24-f31 (n64)
+        return {f"s{k}" for k in range(8)} | {"fp", "ra"} | {f"f{k}" for k in range(20 if arch.bits == 32 else 24, 32)}
     if arch.name.startswith("ppc"):
         # r14-r31 (r31 = frame pointer), f14-f31, cr2-cr4, lr (saved by the prologue)
         return {f"r{k}" for k in range(14, 32)} | {f"f{k}" for k in range(14, 32)} | {"lr"} | \

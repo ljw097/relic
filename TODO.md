@@ -37,12 +37,12 @@ tar의 `main`은 20초 동안 158개 함수를 준비합니다.
   루프 하나와 상태 변수로 묶거나(디스패처), 조건 기반 구조화(DREAM 계열)로 처음부터 덜 남겨야 합니다. 구조화를
   건드리는 변경은 무작위 CFG 테스트(`test_random_cfgs_run_like_the_cfg`, `test_emitted_c_runs_like_the_cfg`,
   `test_goto_elimination_runs_like_the_cfg`)를 반드시 통과해야 합니다.
-- [ ] **구조체 값 전달, 남은 것.** x86-64(System V, Win64), AArch64, 32비트 ARM(하드·소프트 플로트), RISC-V 64,
+- [ ] **구조체 값 전달, 남은 것.** x86-64(System V, Win64), AArch64, 32비트 ARM(하드·소프트 플로트), RISC-V 32·64,
   PowerPC 32(SVR4)·64(ELFv2 리틀 엔디언, ELFv1 빅 엔디언은 8바이트 필드), MIPS o32·n64(정수 필드)는 됩니다
   (`decompiler/aggabi.py`). float 둘이 SSE 레지스터 하나에 들어가는 구조체는 C 작성기가 32비트 lane을 따라가서
   읽습니다(`emit.lane_of`). 남은 것:
-  - RV32: 이 환경에 RV32 libc가 없어 qemu로 확인할 수 없었습니다.
-  - MIPS의 실수(부동소수점 자체를 아직 모델링하지 않음), 빅 엔디언(MIPS, PowerPC64)에서 8바이트보다 작은 필드,
+  - MIPS o32에서 정수 인자 뒤에 오는 실수(a0-a3 슬롯이나 스택으로 감: 아직 매개변수로 보지 못함)와 실수 필드가 있는
+    구조체(부동소수점 자체는 1.12에서 넣음), 빅 엔디언(MIPS, PowerPC64)에서 8바이트보다 작은 필드,
     PowerPC의 float HFA(gcc가 VSX `xscvspdpn`으로 변환하는데 lifter가 아직 모름).
   - 32비트 PowerPC에서 `double`을 스택에 4바이트씩 나눠 옮기는 코드(-O2 structval2, -O0 structval_floats)는 프레임
     분석이 두 반쪽을 한 변수로 보지 못해 틀립니다.

@@ -16,10 +16,30 @@ def _ro_value(an: "Analysis", e: Expr) -> Const | None:
     if not (isinstance(e, Load) and isinstance(e.addr, Const) and e.bits in (32, 64, 80)):
         return None
     sec = an.bin.section_at(e.addr.value)
-    if sec is None or sec.w or sec.x or not sec.loaded:
+    if sec is None or sec.x or not sec.loaded or sec.w and not _merged_constant(an, sec, e.addr.value):
         return None
     v = an.bin.read_int(e.addr.value, e.bits // 8)
     return Const(v, e.bits) if v is not None else None
+
+
+def _merged_constant(an: "Analysis", sec, addr: int) -> bool:
+    """RISC-V's default linker script puts the small constants (`.srodata.cst8`: a double
+    literal) in the writable `.sdata`: a word there with no name of its own that the code only
+    ever loads is one of them."""
+    if sec.name != ".sdata" or not an.bin.arch.startswith("riscv") or an.name(addr):
+        return False
+    c = an.__dict__.setdefault("_sdata_consts", {})
+    if addr not in c:
+        refs = an.xrefs_to.get(addr, [])
+        ok = bool(refs)
+        for x in refs:
+            i = an.dis.decode(x.frm)
+            m = (i.mnemonic if i is not None else "").removeprefix("c.")
+            if not (m.startswith(("l", "fl")) and m not in ("lui", "li", "la")):
+                ok = False                  # (a store, or an address taken: a variable)
+                break
+        c[addr] = ok
+    return c[addr]
 
 
 def is_float_expr(e: Expr) -> bool:

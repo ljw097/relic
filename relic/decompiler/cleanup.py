@@ -356,7 +356,7 @@ def rewrite_locals(fn: IRFunction, frame: Frame) -> None:
         b.stmts = out
 
 
-def forward_local_constants(fn: IRFunction) -> bool:
+def forward_local_constants(fn: IRFunction, an: "Analysis | None" = None) -> bool:
     """A stack variable read after it was given a constant in the same block (and not written
     since) is that constant: 32-bit x86 parks the constants of a call sequence in the frame
     (`fst dword [ebp-0x60]` ... `fld dword [ebp-0x60]`). A variable whose address escapes (is
@@ -388,6 +388,9 @@ def forward_local_constants(fn: IRFunction) -> bool:
         """`e` with its variables' constant definitions put in, if nothing else is in it."""
         if isinstance(e, Var):
             return constant(defs[e], depth + 1) if e in defs and depth < 4 else None
+        if isinstance(e, Load) and an is not None and isinstance(e.addr, Const):
+            from .fpconst import _ro_value
+            return e if _ro_value(an, e) is not None else None     # (a constant in read-only data)
         if isinstance(e, (Reg, Load, StackVar, StackAddr, Call)):
             return None
         kids = children(e)
@@ -779,6 +782,8 @@ def inline_single_use(fn: IRFunction) -> bool:
                         break
                     if any(getattr(d, "name", None) in names for d in stmt_defs(t)):
                         break
+                    if mem and any(isinstance(d, StackVar) for d in stmt_defs(t)):
+                        break       # (a local is memory too: `[&var_118 + 4]` reads its bytes)
                 if target is not None and several:
                     # (one of several definitions of the name: this one's only read is the target,
                     # and nothing reads the name after it before it is set again)

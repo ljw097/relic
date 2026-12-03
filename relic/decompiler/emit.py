@@ -1638,7 +1638,8 @@ class CWriter:
                 return f"({t})({int_type(e.a.bits, True)}){self.expr(inner, PREC_UNARY)}", PREC_UNARY
             return f"({t}){self.expr(e.a, PREC_UNARY)}", PREC_UNARY
         if isinstance(e, Extract):
-            inner = self.expr(e.a, 11)
+            fa = self._float_operand(e.a)       # (the high word of a double: its bits shifted)
+            inner = self.expr(fa if fa is not None else e.a, 11)
             return f"({int_type(e.bits, True)})({inner} >> {e.lo})", PREC_UNARY
         if isinstance(e, Ite) and e.bits == 1 and (isinstance(e.a, Const) or isinstance(e.b, Const)):
             from .passes import bool_ite
@@ -1844,6 +1845,14 @@ class CWriter:
         bits read as one, else through a union (`((union { uint64_t u; double f; }){ x }).f`)."""
         if is_float_expr(e) or self._lv_float(e):
             return self.fexpr(e, 0, w)
+        if isinstance(e, BinOp) and e.bits == w and isinstance(e.b, Const) and \
+                (e.op == "^" and e.b.value == 1 << (w - 1) or e.op == "&" and e.b.value == (1 << (w - 1)) - 1):
+            # the sign bit flipped / cleared (-O0's integer `xor` / `and` of a float's bits)
+            inner = self._as_float(e.a, w)
+            if e.op == "^":
+                return f"-{inner}" if inner[:1].isalnum() or inner[:1] in "(*" and not inner.startswith("-") \
+                    else f"-({inner})"
+            return f"{'fabs' if w == 64 else 'fabsf'}({inner})"
         f = self._agg_lane(e, w, True) if w in (32, 64) else None
         if f is not None:
             return f

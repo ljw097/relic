@@ -427,6 +427,27 @@ def test_cross_riscv64_recompiles(prog, opt, tmp_path):
 
 
 @pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
+@pytest.mark.parametrize("prog", sorted(_PROGRAMS) + ["structval_dwords"])
+def test_cross_riscv32_recompiles(prog, opt, tmp_path):
+    """RISC-V ILP32D: two words of integer registers per struct (an 8-byte field in two, a bigger
+    struct by reference), the floating-point convention first (two doubles: 16 bytes, still fa0 /
+    fa1), double constants the linker put in `.sdata`. Freestanding (tests/src/rv32rt.c), run under
+    qemu-riscv32."""
+    from test_floats import RV32_RUN
+    cc, qemu = shutil.which("riscv64-linux-gnu-gcc"), shutil.which("qemu-riscv32")
+    if cc is None or qemu is None:
+        pytest.skip("needs riscv64-linux-gnu-gcc and qemu-riscv32")
+    code = _cross_roundtrip(cc, [qemu], opt, prog, tmp_path, flags=RV32_RUN,
+                            libs=(os.path.join(HERE, "src", "rv32rt.c"),))
+    if prog == "structval":
+        sig = {f: next(ln for ln in code[f].splitlines() if f + "(" in ln) for f in ("add", "norm", "scale", "build")}
+        assert sig["add"] == "struct pt add(struct pt a1, struct pt a2)"
+        assert sig["norm"] == "double norm(struct fpt a1)" and "a1.x" in code["norm"], code["norm"]
+        assert sig["scale"] == "double scale(struct mix a1, int a2)" and "a1.tag" in code["scale"]
+        assert sig["build"] == "struct wide build(struct q a1, struct dq a2)" and "4.0" in code["build"]
+
+
+@pytest.mark.parametrize("opt", ["O0", "O1", "O2"])
 @pytest.mark.parametrize("prog", sorted(_PROGRAMS))
 def test_cross_aarch64_programs_recompile(prog, opt, tmp_path):
     """AAPCS64 with every program: a struct that no longer fits in the core registers goes on the

@@ -85,6 +85,11 @@ VARIANTS = {
     "floats_ppc_O2": ["-O2", "-fno-tree-vectorize"],
     "floats_ppc64_O0": ["-O0"],
     "floats_ppc64_O2": ["-O2", "-fno-tree-vectorize"],
+    # MIPS floating point: n64 (little-endian) and o32 (big-endian, -mfpxx: 64-bit FPRs)
+    "floats_mips64_O0": ["-O0"],
+    "floats_mips64_O2": ["-O2", "-fno-tree-vectorize"],
+    "floats_mipsbe_O0": ["-O0"],
+    "floats_mipsbe_O2": ["-O2", "-fno-tree-vectorize"],
     # struct recovery
     "structs_O0": ["-O0", "-fno-stack-protector", "-no-pie"],
     "structs_O2": ["-O2", "-fno-stack-protector", "-no-pie", "-fno-inline"],
@@ -125,13 +130,13 @@ COMPILERS = {"vuln64_pe": "x86_64-w64-mingw32-gcc", "vuln32_pe": "i686-w64-mingw
                                                      "floats_a64_O0", "floats_a64_O2")},
              **{n: "mipsel-linux-gnu-gcc" for n in ("vuln_mips", "vuln_mips_pie", "flow_mips_O0", "flow_mips_O2")},
              **{n: "mips-linux-gnu-gcc" for n in ("vuln_mipsbe", "vuln_mipsbe_pie", "flow_mipsbe_O0",
-                                                  "flow_mipsbe_O2")},
+                                                  "flow_mipsbe_O2", "floats_mipsbe_O0", "floats_mipsbe_O2")},
              **{n: "powerpc-linux-gnu-gcc" for n in ("vuln_ppc", "vuln_ppc_pie", "flow_ppc_O0", "flow_ppc_O2",
                                                      "floats_ppc_O0", "floats_ppc_O2")},
              **{n: "powerpc64le-linux-gnu-gcc" for n in ("vuln_ppc64", "vuln_ppc64_pie", "flow_ppc64_O0",
                                                          "flow_ppc64_O2", "floats_ppc64_O0", "floats_ppc64_O2")},
              **{n: "mips64el-linux-gnuabi64-gcc" for n in ("vuln_mips64", "vuln_mips64_pie", "flow_mips64_O0",
-                                                           "flow_mips64_O2")},
+                                                           "flow_mips64_O2", "floats_mips64_O0", "floats_mips64_O2")},
              **{n: "riscv64-linux-gnu-gcc" for n in ("vuln_rv64", "vuln_rv64_pie", "flow_rv64_O0", "flow_rv64_O2",
                                                      "floats_rv64_O0", "floats_rv64_O2", "flow_rv32_O0",
                                                      "flow_rv32_O2", "floats_rv32_O0", "floats_rv32_O2")},
@@ -147,7 +152,9 @@ SOURCES = {"structs_O0": os.path.join(HERE, "src", "structs.c"), "structs_O2": o
                                                                 "floats_thumb_O2", "floats_rv64_O0",
                                                                 "floats_rv64_O2", "floats_rv32_O0", "floats_rv32_O2",
                                                                 "floats_ppc_O0", "floats_ppc_O2",
-                                                                "floats_ppc64_O0", "floats_ppc64_O2")},
+                                                                "floats_ppc64_O0", "floats_ppc64_O2",
+                                                                "floats_mips64_O0", "floats_mips64_O2",
+                                                                "floats_mipsbe_O0", "floats_mipsbe_O2")},
            **{n: os.path.join(HERE, "src", "ldouble.c") for n in ("ldouble_O0", "ldouble_O2", "ldouble32_O0",
                                                                  "ldouble32_O2")},
            "libcalls_O1": os.path.join(HERE, "src", "libcalls.c"),
@@ -166,7 +173,8 @@ LIBS = {n: ["-lm"] for n in ("floats_O0", "floats_O2", "floats32_O0", "floats32_
                               "floats_a64_O0",
                               "floats_a64_O2", "floats_arm_O0",
                               "floats_arm_O2", "floats_thumb_O2", "floats_rv64_O0", "floats_rv64_O2",
-                              "floats_ppc_O0", "floats_ppc_O2", "floats_ppc64_O0", "floats_ppc64_O2")}
+                              "floats_ppc_O0", "floats_ppc_O2", "floats_ppc64_O0", "floats_ppc64_O2",
+                              "floats_mips64_O0", "floats_mips64_O2", "floats_mipsbe_O0", "floats_mipsbe_O2")}
 
 
 def _build(name: str) -> str:
@@ -306,6 +314,10 @@ floats_ppc_O0 = _fixture("floats_ppc_O0")
 floats_ppc_O2 = _fixture("floats_ppc_O2")
 floats_ppc64_O0 = _fixture("floats_ppc64_O0")
 floats_ppc64_O2 = _fixture("floats_ppc64_O2")
+floats_mips64_O0 = _fixture("floats_mips64_O0")
+floats_mips64_O2 = _fixture("floats_mips64_O2")
+floats_mipsbe_O0 = _fixture("floats_mipsbe_O0")
+floats_mipsbe_O2 = _fixture("floats_mipsbe_O2")
 vuln_ppc_stripped = _fixture("vuln_ppc_stripped")
 vuln_ppc64_stripped = _fixture("vuln_ppc64_stripped")
 vuln_ppc = _fixture("vuln_ppc")

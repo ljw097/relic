@@ -27,8 +27,8 @@ from typing import TYPE_CHECKING
 
 from ...analysis.functions import NORETURN
 from ...disasm import Insn
-from ..ir import (Assign, BinOp, Branch, Call, CallStmt, Const, Effect, Expr, IndirectJump, Intrinsic, Ite, Jump,
-                  Load, Reg, Return, Stmt, Store, UnOp, Unknown, mask)
+from ..ir import (Assign, BinOp, Branch, Call, CallStmt, Cast, Const, Effect, Expr, Extract, IndirectJump, Intrinsic,
+                  Ite, Jump, Load, Reg, Return, Stmt, Store, UnOp, Unknown, mask)
 from .x86 import LiftError, cast
 
 if TYPE_CHECKING:
@@ -82,6 +82,22 @@ def _cmp(op: str, a: Expr, b: Expr) -> Expr:
     return BinOp(op, a, b, 1)
 
 
+def _local_got_words(b, size: int):
+    """The local GOT entries (page addresses, static data) as link-time constants, per binary."""
+    cached = getattr(b, "_mips_const_words", None)
+    if cached is not None:
+        return cached
+    from ..ir import ConstWords
+    words = ConstWords()
+    lo, hi = b.mips_local_got
+    for a in range(lo, hi - size + 1, size):
+        v = b.read_int(a, size)
+        if v is not None:
+            words[a] = (size, v)
+    b._mips_const_words = words
+    return words
+
+
 class MipsLifter:
     def __init__(self, an: "Analysis"):
         self.an = an
@@ -93,6 +109,9 @@ class MipsLifter:
         self.W = W
         self.n64 = W == 64
         self.HI, self.LO = Reg("hi", W), Reg("lo", W)
+        # the local GOT's words are link-time constants: n64 PIC reads them through a register it
+        # computes from $t9 (`daddu $v1, $v1, $t9`), which only constant propagation resolves
+        self.const_words = _local_got_words(an.bin, W // 8) if an.bin.mips_local_got[1] else None
 
     # ----------------------------------------------------------- helpers
     def emit(self, s: Stmt):
@@ -131,8 +150,10 @@ class MipsLifter:
             return Const(self.gp, W)
         if name in _GPR:
             return Reg(name, W)
-        if name[:1] == "f" and name[1:].isdigit():                    # FPU
-            return Reg(name, 32)
+        if name[:1] == "f" and name[1:].isdigit():                    # FPU (64-bit: FR=1, fpxx, n64)
+            return Reg(name, 64)
+        if name.startswith("fcc") and name[3:].isdigit():
+            return Reg(name, 1)
         raise LiftError(f"register {name}")
 
     def write_reg(self, name: str, v: Expr, canon: bool = False):
@@ -141,8 +162,14 @@ class MipsLifter:
             return
         r = self.read_reg(name)
         if v.bits != r.bits:
-            v = cast("low", v, r.bits) if v.bits > r.bits else cast("sext", v, r.bits)
+            # (a single in a 64-bit FPR: its low half, the rest zero)
+            ext = "zext" if name[:1] == "f" else "sext"
+            v = cast("low", v, r.bits) if v.bits > r.bits else cast(ext, v, r.bits)
         self.assign(r, v)
+
+    def freg(self, op, bits: int) -> Expr:
+        r = self.read_reg(self.reg_name(op.reg))
+        return r if bits == 64 else Cast("low", r, bits)
 
     def operand(self, op) -> Expr:
         if op.type == OP_REG:
@@ -215,6 +242,8 @@ class MipsLifter:
         h = getattr(self, "_i_" + m.replace(".", "_"), None)
         if h is not None:
             h(i, ops)
+        elif self._fpu(i, m, ops):
+            pass
         elif m in self._LOAD or m in self._STORE:
             self._ldst(i, m, ops)
         elif m in _BRANCH:
@@ -643,9 +672,103 @@ class MipsLifter:
         mem = next(o for o in ops if o.type == OP_MEM)
         r = self.reg_name(ops[0].reg)
         if load:
-            self.assign(Reg(r, size), Load(self.address(mem), size))
+            self.write_reg(r, Load(self.address(mem), size))
         else:
-            self.emit(Store(i.addr, self.address(mem), Reg(r, size)))
+            self.emit(Store(i.addr, self.address(mem), self.freg(ops[0], size)))
+
+    # --------------------------------------------------------- floating point
+    # FPRs are 64 bits (FR=1: n64, and o32 built -mfpxx, which moves a double's halves with
+    # mtc1 / mthc1); a single is the low half. `c.cond.fmt` sets a condition flag `fccN` that
+    # `bc1t` / `bc1f` and `movt` / `movf` read.
+    _FMT = {"s": 32, "d": 64, "w": 32, "l": 64}
+    _FARITH = {"add": "f+", "sub": "f-", "mul": "f*", "div": "f/"}
+    # c.cond: (comparison, negated): the 16 conditions, the signaling ones as their quiet twins
+    _FCOND = {"f": None, "sf": None, "un": "funord", "ngle": "funord", "eq": "f==", "seq": "f==",
+              "ueq": "f==u", "ngl": "f==u", "olt": "f<", "lt": "f<", "ult": "f<u", "nge": "f<u",
+              "ole": "f<=", "le": "f<=", "ule": "f<=u", "ngt": "f<=u"}
+
+    def _fpu(self, i, m, ops) -> bool:
+        """An FPU instruction; whether it was one."""
+        parts = m.split(".")
+        op = parts[0]
+        fmt = self._FMT.get(parts[-1])
+        regs = [self.reg_name(o.reg) for o in ops if o.type == OP_REG]
+        if op in self._FARITH and len(parts) == 2 and fmt in (32, 64) and len(ops) == 3:
+            self.write_reg(regs[0], BinOp(self._FARITH[op], self.freg(ops[1], fmt), self.freg(ops[2], fmt), fmt))
+        elif op in ("madd", "msub", "nmadd", "nmsub") and len(parts) == 2 and len(ops) == 4:
+            # fd = fs * ft +- fr (MIPS32 R2 / MIPS64: the product is rounded first -- not fused)
+            fr, fs, ft = (self.freg(o, fmt) for o in ops[1:4])
+            prod = BinOp("f*", fs, ft, fmt)
+            v: Expr = BinOp("f+" if op.endswith("madd") else "f-", prod, fr, fmt)
+            if op.startswith("n"):
+                v = UnOp("fneg", v, fmt)
+            self.write_reg(regs[0], v)
+        elif op in ("mov", "neg", "abs", "sqrt") and len(parts) == 2 and fmt in (32, 64):
+            x = self.freg(ops[1], fmt)
+            v = x if op == "mov" else UnOp("fneg", x, fmt) if op == "neg" else \
+                Intrinsic(op if op == "sqrt" else "fabs", (x,), fmt) if fmt == 64 else \
+                Intrinsic((op if op == "sqrt" else "fabs") + "f", (x,), fmt)
+            self.write_reg(regs[0], v)
+        elif op == "cvt" and len(parts) == 3:
+            dst, src = self._FMT[parts[1]], parts[2]
+            if parts[1] in ("s", "d") and src in ("s", "d"):
+                v = Intrinsic("fpconv", (self.freg(ops[1], self._FMT[src]),), dst)
+            elif parts[1] in ("s", "d"):                # from an integer in an FPR
+                v = Intrinsic("sitofp", (self.freg(ops[1], self._FMT[src]),), dst)
+            else:                                       # to an integer, in the current mode (nearest)
+                fb = self._FMT[src]
+                v = Intrinsic("fptosi", (Intrinsic("rint" + ("f" if fb == 32 else ""),
+                                                   (self.freg(ops[1], fb),), fb),), dst)
+            self.write_reg(regs[0], v)
+        elif op in ("trunc", "round", "floor", "ceil") and len(parts) == 3 and parts[1] in ("w", "l"):
+            fb = self._FMT[parts[2]]
+            x = self.freg(ops[1], fb)
+            if op != "trunc":
+                x = Intrinsic(op + ("f" if fb == 32 else ""), (x,), fb)
+            self.write_reg(regs[0], Intrinsic("fptosi", (x,), self._FMT[parts[1]]))
+        elif op == "c" and len(parts) == 3:
+            cond = self._FCOND.get(parts[1])
+            cc = regs[0] if len(regs) == 3 else f"fcc{self.an.dis.mips_fcc.get(i.addr, 0)}"
+            a, b = (self.freg(o, self._FMT[parts[2]]) for o in [o for o in ops if o.type == OP_REG][-2:])
+            self.write_reg(cc, BinOp(cond, a, b, 1) if cond else Const(0, 1))
+        elif m in ("mtc1", "mthc1", "dmtc1"):
+            g, f = self.operand(ops[0]), self.read_reg(regs[1])
+            if m == "dmtc1":
+                v = g
+            elif m == "mtc1":
+                v = BinOp("|", BinOp("&", f, Const(0xFFFFFFFF00000000, 64), 64), cast("zext", self.lo32(g), 64), 64)
+            else:
+                v = BinOp("|", BinOp("&", f, Const(0xFFFFFFFF, 64), 64),
+                          BinOp("<<", cast("zext", self.lo32(g), 64), Const(32, 8), 64), 64)
+            self.write_reg(regs[1], v)
+        elif m in ("mfc1", "mfhc1", "dmfc1"):
+            f = self.read_reg(regs[1])
+            v = f if m == "dmfc1" else Cast("low", f, 32) if m == "mfc1" else Extract(f, 32, 32)
+            self.write_reg(regs[0], v)
+        elif m in ("movt", "movf", "movt.s", "movt.d", "movf.s", "movf.d"):
+            cc = regs[2] if len(regs) == 3 else "fcc0"
+            c = self.read_reg(cc)
+            if op == "movf":
+                c = UnOp("!", c, 1)
+            fp = len(parts) == 2
+            src = self.freg(ops[1], fmt) if fp else self.read_reg(regs[1])
+            old = self.freg(ops[0], fmt) if fp else self.read_reg(regs[0])
+            self.write_reg(regs[0], Ite(c, src, old, src.bits))
+        elif op in ("movz", "movn") and len(parts) == 2 and fmt in (32, 64):
+            t = self.read_reg(regs[2])
+            c = BinOp("==" if op == "movz" else "!=", t, Const(0, t.bits), 1)
+            self.write_reg(regs[0], Ite(c, self.freg(ops[1], fmt), self.freg(ops[0], fmt), fmt))
+        else:
+            return False
+        return True
+
+    def _i_bc1t(self, i, ops):
+        regs = [self.reg_name(o.reg) for o in ops if o.type == OP_REG]
+        c = self.read_reg(regs[0] if regs else "fcc0")
+        test = self.tmp(c if i.mnemonic.startswith("bc1t") else UnOp("!", c, 1))
+        self.emit(Branch(i.addr, test, i.target, i.end + 4))
+
+    _i_bc1f = _i_bc1t
 
     def _i_lwc1(self, i, ops):
         self._fpu_ldst(i, ops, 32, True)

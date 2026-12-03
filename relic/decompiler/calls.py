@@ -567,6 +567,18 @@ def positional_order(arch: ArchInfo, ints: list[str], fps: list) -> list[int] | 
     Argument k goes in r(3+k) if it is an integer, else in the next FPR (taking r(3+k) up too),
     so each integer parameter's register says where it was; the floats fill the other places.
     None elsewhere (integers first, then floats: the registers do not say)."""
+    if arch.name == "mips-n64":
+        # MIPS n64: argument k is a(k) or f(12 + k), so every register says where it was
+        regs = [*ints, *(r for r, _ in fps)]
+        place = {}
+        for k, r in enumerate(regs):
+            if r[:1] == "a" and r[1:].isdigit():
+                place[k] = int(r[1:])
+            elif r[:1] == "f" and r[1:].isdigit():
+                place[k] = int(r[1:]) - 12
+            else:
+                place[k] = 100 + k
+        return sorted(range(len(regs)), key=lambda k: place[k])
     if not arch.name.startswith("ppc64"):
         return None
     pos = {int(r[1:]) - 3: k for k, r in enumerate(ints) if r[:1] == "r" and r[1:].isdigit()}
@@ -1118,6 +1130,10 @@ def recover_calls(fn: IRFunction, an: "Analysis", arch: ArchInfo) -> IRFunction:
                     selected = ["x8"] + selected        # (where the struct result goes: first)
                 fps = fp_params(an, arch, tgt)
                 widths = dict(fps)
+                if arch.name == "mips-n64" and fps:
+                    # (n64: argument k is a(k) or f(12 + k): where a float is, there is no integer)
+                    taken = {f"a{int(r[1:]) - 12}" for r, _ in fps}
+                    selected = [r for r in selected if r not in taken]
                 fints = dict(float_int_params(an, arch, tgt))      # RISC-V: floats past fa7
                 halves = {x for r in fints for x in r.split(":")}
                 selected = [r for r in selected if r not in halves]

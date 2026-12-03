@@ -24,6 +24,8 @@ FP_ARGS = {"x64-sysv": tuple(f"xmm{k}" for k in range(8)), "x64-win": tuple(f"xm
            "arm-aapcs-vfp": tuple(f"d{k}" for k in range(8)),
            "riscv64-lp64d": tuple(f"fa{k}" for k in range(8)),
            "riscv32-ilp32d": tuple(f"fa{k}" for k in range(8)),
+           "mips-n64": tuple(f"f{k}" for k in range(12, 20)),
+           "mips-o32": ("f12", "f14"),        # (only while the arguments so far are all floats)
            "ppc32-sysv": tuple(f"f{k}" for k in range(1, 9)),
            "ppc64-elfv2": tuple(f"f{k}" for k in range(1, 14)),
            "ppc64-elfv1": tuple(f"f{k}" for k in range(1, 14)),
@@ -40,6 +42,8 @@ def fp_ret_reg(arch: ArchInfo) -> str:
         return "fa0"
     if arch.name.startswith("ppc"):
         return "f1"
+    if arch.name.startswith("mips"):
+        return "f0"
     if arch.name == "x86-cdecl":
         return "x87_0"                   # the bottom of the x87 stack (lift/x87.py)
     return FP_RET
@@ -420,6 +424,21 @@ def _last_writes(an, fn: IRFunction, arch: ArchInfo) -> int | None:
     return 32 if widths == {32} else 64
 
 
+def _mips_moved_in(e) -> int | None:
+    """MIPS: core-register bits moved into the result FPR -- `dmtc1 $v0, $f0` (a double), `mtc1`
+    into its low half (a float): -O0 negates with an integer `xor` of the sign bit."""
+    from .ir import BinOp, Cast
+    if isinstance(e, Reg) and e.bits == 64 and not (e.name[:1] == "f" and e.name[1:].isdigit()):
+        return 64                       # (a core register: MIPS's v0 is no vector register)
+    if isinstance(e, BinOp) and e.op == "|":
+        if any(isinstance(x, BinOp) and x.op == "<<" and isinstance(x.b, Const) and x.b.value == 32
+               for x in (e.a, e.b)):
+            return 64                   # (`mthc1`: the high half -- of a double)
+        if any(isinstance(x, Cast) and x.kind == "zext" and x.a.bits == 32 for x in (e.a, e.b)):
+            return 32
+    return None
+
+
 def _scan_back(an, fn, b, k, arch, seen, depth, reg: str | None = None) -> int | None:
     """Width of the float `reg` holds before statement `k` of block `b`, following copies between
     xmm registers back (`movapd xmm0, xmm2` after `minsd xmm2, ...`); 0 for a zeroed register or an
@@ -433,6 +452,8 @@ def _scan_back(an, fn, b, k, arch, seen, depth, reg: str | None = None) -> int |
             if reg == ret and isinstance(d, Reg) and d.name == arch.ret:
                 return None
             if isinstance(d, Reg) and d.name == reg and isinstance(s, Assign):
+                if arch.name.startswith("mips") and _mips_moved_in(s.src) is not None:
+                    return _mips_moved_in(s.src)
                 src = _xmm_source(s.src)
                 if src is not None:
                     reg = src                           # a copy: what the source held
@@ -540,6 +561,8 @@ def fp_params(an: "Analysis", arch: ArchInfo, target: int) -> list[tuple[str, in
                 visit(top, None)
         for k, r in enumerate(FP_ARGS[arch.name]):
             if r not in widths:
+                if arch.name == "mips-n64":
+                    continue                # (positional: f13 is argument 1 whatever argument 0 was)
                 break
             h = halves.get(r, set())
             if arch.name == "arm-aapcs-vfp" and "whole" not in h:
@@ -980,10 +1003,30 @@ def place_args(arch: ArchInfo, classes: list[str], int_regs: tuple[str, ...],
         out = [None if k >= len(int_regs) else ("=" if c in "df" else "") + int_regs[k]
                for k, c in enumerate(classes)]
         return out
-    if arch.name == "x64-win":
+    if arch.name == "mips-n64" and variadic:
+        # n64: a variadic float travels in the integer register of its position
+        return [None if k >= len(int_regs) else ("=" if c in "df" else "") + int_regs[k]
+                for k, c in enumerate(classes)]
+    if arch.name in ("x64-win", "mips-n64"):
+        # argument k in the k-th register of its kind (MIPS n64: a(k) or f(12 + k))
         for k, c in enumerate(classes):
             regs = fpr if c in "df" else int_regs
             out.append(regs[k] if k < len(regs) else None)
+        return out
+    if arch.name == "mips-o32":
+        # o32: the first two arguments in f12 / f14 while they are floats; every other one takes
+        # the next 4-byte slots of a0-a3 (a double two, 8-aligned), then the stack
+        slot, lead = 0, True
+        for k, c in enumerate(classes):
+            if c in "df" and lead and k < 2:
+                out.append(fpr[k])
+                slot += 2 if c == "d" else 1
+                continue
+            lead = False
+            if c in "df":
+                return out + [None] * (len(classes) - len(out))     # (a double in core registers: not handled)
+            out.append(int_regs[slot] if slot < len(int_regs) else None)
+            slot += 1
         return out
     ni = nf = 0
     for c in classes:

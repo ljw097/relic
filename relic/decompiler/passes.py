@@ -412,6 +412,9 @@ def _simp_node(e: Expr) -> Expr:
             if (ones(a) and _droppable(b)) or (ones(b) and _droppable(a)): return Const(mask(w), w)
         elif op == "&":
             if (z(a) and _droppable(b)) or (z(b) and _droppable(a)): return Const(0, w)
+            if isinstance(b, Const) and isinstance(a, BinOp) and a.op == "&" and isinstance(a.b, Const):
+                k = a.b.value & b.value               # `(x & K1) & K2` -> `x & (K1 & K2)`
+                return Const(0, w) if k == 0 and _droppable(a.a) else BinOp("&", a.a, Const(k, w), w)
             if ones(b): return a
             if ones(a): return b
             if a == b and _droppable(a): return a
@@ -829,14 +832,15 @@ def _sign_fixups(fn: IRFunction) -> bool:
     changed = False
     for h in list(fn.blocks.values()):
         last = h.stmts[-1] if h.stmts else None
-        if not isinstance(last, Branch) or not _sign_test(last.cond) or last.true == last.false:
+        if not isinstance(last, Branch) or last.true == last.false:
             continue
+        sign = _sign_test(last.cond)
         t, f = fn.blocks.get(last.true), fn.blocks.get(last.false)
         if t is None or f is None:
             continue
         # two returns: `return c ? a : b`
         rets = [b.stmts[0] if len(b.stmts) == 1 and isinstance(b.stmts[0], Return) else None for b in (t, f)]
-        if all(r is not None and r.value is not None and _droppable(r.value) for r in rets) and \
+        if sign and all(r is not None and r.value is not None and _droppable(r.value) for r in rets) and \
                 t.preds == [h.addr] and f.preds == [h.addr]:
             r = rets[0]
             h.stmts[-1] = Return(r.addr, Ite(last.cond, rets[0].value, rets[1].value, r.value.bits))
@@ -852,6 +856,11 @@ def _sign_fixups(fn: IRFunction) -> bool:
             phis = [s for s in join.stmts if isinstance(s, Assign) and isinstance(s.src, Phi)]
             srcs = [dict(s.src.sources) for s in phis]
             if not phis or not all(side.addr in d and h.addr in d and _droppable(d[side.addr]) for d in srcs):
+                continue
+            # (any condition when the phis only choose 0 or 1: `x = 1; if (a != b) x = 0;` of a
+            # machine without a set-on-condition for floats -- `x = a == b`)
+            if not sign and not all(isinstance(d[k], Const) and d[k].value in (0, 1)
+                                    for d in srcs for k in (side.addr, h.addr)):
                 continue
             for s, d in zip(phis, srcs):
                 s.src = Ite(c, d[side.addr], d[h.addr], s.src.bits)
@@ -1261,7 +1270,7 @@ def _join_half_stores(fn: IRFunction, half) -> bool:
             if not (isinstance(s, Store) and s.src.bits == 32):
                 continue
             h = half(s.src)
-            if h is None or h[1] != 0 or not isinstance(h[0], (Var, Const)):
+            if h is None or h[1] != 0 or not (isinstance(h[0], (Var, Const)) or _movable(h[0])):
                 continue
             base, k = _split_addr(s.dst)
             for j2 in range(j + 1, len(stmts)):
@@ -1284,7 +1293,7 @@ def optimize(fn: IRFunction, arch: ArchInfo | None = None) -> IRFunction:
     """Run every pass to a fixpoint. Mutates and returns `fn` (expects SSA input)."""
     folded: dict = {}
     conds: dict = {}
-    halves = arch is not None and arch.name.startswith("arm-aapcs")
+    halves = arch is not None and arch.name.startswith(("arm-aapcs", "riscv32"))     # (doubles in two words)
     words = arch is not None and arch.name.startswith("riscv32")
     if arch is not None and arch.name.startswith("ppc"):
         _rewrite(fn, lambda e: transform(e, _plain_single))
